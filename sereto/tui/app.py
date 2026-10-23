@@ -1181,6 +1181,37 @@ class ConfigScreen(_PoppableScreen):
             timeout=5,
         )
 
+    def _current_general_values(self) -> dict[str, str]:
+        vc = self._active_vc
+        return dict(zip(self._GENERAL_INPUTS, (vc.id, vc.name, vc.version_description), strict=True))
+
+    def on_project_reloaded(self, _: ProjectReloaded) -> None:
+        """Show the re-read configuration, keeping the selected record and unsaved edits in the General tab."""
+        new_values = self._current_general_values()
+        for selector, new_value in new_values.items():
+            input_widget = self.query_one(selector, Input)
+            # Compare the current input value with its latest snapshot
+            if input_widget.value == self._general_values.get(selector):
+                # Only overwrite inputs the user has not edited yet
+                input_widget.value = new_value
+        self._general_values = new_values
+
+        # Re-select the same record by identity, not position: external edits may insert/remove records before it.
+        # If the record was removed (or cannot be identified), nothing is selected.
+        selected = self._selected_record_row
+        selected_key = None
+        if isinstance(selected, (_TargetRow, _DateRow, _PersonRow)):
+            selected_key = selected.record_key
+        self._selected_record_row = None
+        self._refresh_targets()
+        self._refresh_dates()
+        self._refresh_people()
+        if selected_key is not None:
+            for row in self._record_rows.get(self._active_tab, []):
+                if isinstance(row, (_TargetRow, _DateRow, _PersonRow)) and row.record_key == selected_key:
+                    self.select_record(row)
+                    break
+
     # ── Button handlers ────────────────────────────────────────────────────────
     @on(Button.Pressed, "#save-general")
     def handle_save_general(self) -> None:
@@ -2819,6 +2850,8 @@ class SeretoUnifiedApp(App[None]):
         self._current_project: Project | None = None
         self.selected_project_version: str | None = None
         self.categories: list[str] = []
+        self._project_watcher: ProjectWatcher | None = None
+        self._projects_watcher: ProjectsDirWatcher | None = None
         try:
             if project is not None and is_project_dir(project.path):
                 self.current_project = project

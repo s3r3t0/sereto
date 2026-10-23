@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Use stable target IDs so renaming targets preserves finding paths, customized layouts, and existing filesystem links. Retests preserve IDs while using separate version-suffixed directories (just like before). Directory naming retains the target_ prefix and existing version suffix convention (no suffix for v1.0). Legacy directories remain unchanged; their name-derived component becomes the target ID.
+- Propagate file-system changes to the TUI: the active project and all projects under projects_path are watched with `watchdog` and reloaded whenever its files change (including edits made outside the TUI), so renders and all screens reflect the current projects' states.
 
 ## [0.10.0] - 2026-11-20
 
