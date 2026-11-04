@@ -85,6 +85,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bump yarl from 1.22.0 to 1.25.1
 - Update GitHub Actions versions.
 
+### Fixed
+
+- Use stable target IDs so renaming targets preserves finding paths, customized layouts, and existing filesystem links. Retests preserve IDs while using separate version-suffixed directories (just like before). Directory naming retains the target_ prefix and existing version suffix convention (no suffix for v1.0). Legacy directories remain unchanged; their name-derived component becomes the target ID.
+
 ## [0.10.0] - 2026-11-20
 
 ### Added

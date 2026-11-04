@@ -72,6 +72,7 @@ def edit_config(
             risk_due_dates=project.settings.risk_due_dates,
         ).save()
 
+    current = project.config
     if non_interactive:
         if extra_json is None:
             raise SeretoValueError("'--extra' is required in non-interactive mode.")

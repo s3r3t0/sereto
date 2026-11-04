@@ -567,6 +567,9 @@ class Config:
         if self._disk_content is None:
             self._disk_content = self._read_disk_content()
 
+    def __post_init__(self) -> None:
+        _validate_target_directories(self.version_configs.values())
+
     @classmethod
     @validate_call
     def load_from(cls, path: FilePath, templates: DirectoryPath, risk_due_dates: TypeRiskDueDates) -> Self:
@@ -694,6 +697,50 @@ class Config:
         except FileExistsError as exc:
             raise SeretoPathError(f"Cannot create configuration file: '{self.path}' already exists.") from exc
         self._disk_content = content
+        
+    def update(self, data: str | ConfigModel, templates: DirectoryPath) -> None:
+        """Validate JSON or model data, then save and apply configuration changes."""
+        try:
+            model = ConfigModel.model_validate_json(data.model_dump_json() if isinstance(data, ConfigModel) else data)
+        except ValidationError as exc:
+            raise SeretoValueError(f"invalid config\n\n{exc}") from exc
+
+        for new_version, new_version_config in model.version_configs.items():
+            if new_version not in self.version_configs:
+                continue
+            # Same version in both - check that target IDs are not changed since they are considered immutable
+            existing_ids = {target.data.id for target in self.version_configs[new_version].targets}
+            if any(target.id not in existing_ids for target in new_version_config.targets):
+                raise SeretoValueError("Target IDs cannot be changed.")
+
+        updated = Config(
+            sereto_version=model.sereto_version,
+            version_configs={
+                version: VersionConfig.from_model(
+                    model=version_config,
+                    version=version,
+                    project_path=self.path.parent,
+                    templates=templates,
+                    risk_due_dates=self.risk_due_dates,
+                )
+                for version, version_config in model.version_configs.items()
+            },
+            path=self.path,
+            risk_due_dates=self.risk_due_dates,
+        )
+        original_content = self.path.read_bytes()
+        try:
+            updated.save()
+        except OSError as exc:
+            try:
+                # Attempt to restore the original configuration content in case of failure
+                self.path.write_bytes(original_content)
+            except OSError as rollback_exc:
+                logger.error("Failed to restore configuration '{}': {}", self.path, rollback_exc)
+            raise SeretoPathError(f"Failed to apply configuration edit: {exc}") from exc
+
+        self.sereto_version = updated.sereto_version
+        self.version_configs = updated.version_configs
 
     @property
     def versions(self) -> list[ProjectVersion]:
