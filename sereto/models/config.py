@@ -12,8 +12,6 @@ from sereto.models.person import Person
 from sereto.models.target import (
     TARGET_ID_PATTERN,
     AnyTargetModel,
-    TargetModel,
-    parse_target_model,
     target_directory_name,
 )
 from sereto.models.version import ProjectVersion, SeretoVersion
