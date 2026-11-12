@@ -1114,8 +1114,8 @@ class ConfigScreen(_PoppableScreen):
         If the displayed version no longer exists (the app then selects another one), the unsaved edits and the
         selection belong to the removed version, so they are discarded instead.
         """
-        version_changed = self.app.selected_project_version != self._shown_version  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-        self._shown_version = self.app.selected_project_version  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        version_changed = self.app.selected_project_version != self._shown_version  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        self._shown_version = self.app.selected_project_version  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         self._close_stale_record_dialog()
         new_values = self._current_general_values()
         for selector, new_value in new_values.items():
