@@ -62,7 +62,8 @@ class RenderTool(SeretoBaseModel):
         # Run the command and measure the execution time
         start_time = time.time()
         try:
-            result = subprocess.run(command, cwd=cwd, input=input, capture_output=True, env=env)
+            # Commands come from the user's own render recipes; run as an argument list, never through a shell
+            result = subprocess.run(command, cwd=cwd, input=input, capture_output=True, env=env)  # noqa: S603
         except FileNotFoundError:
             raise SeretoPathError(
                 f"command {command[0]!r} not found; make sure it is installed and available in PATH"
