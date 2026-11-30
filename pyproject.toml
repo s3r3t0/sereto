@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sereto"
-version = "0.9.0"
+version = "0.10.0"
 description = "Security Reporting Tool."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -37,6 +37,7 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: Implementation :: CPython",
   "Programming Language :: Python",
@@ -60,9 +61,9 @@ dependencies = [
   "pandocfilters~=1.5.1",
   "pathspec~=1.1.1",
   "prompt-toolkit~=3.0.53",
-  "pydantic-settings~=2.15.0",
+  "pydantic-settings~=2.16.3",
   "pydantic[email]~=2.14.3",
-  "pypdf~=6.21.2",
+  "pypdf~=7.1.0",
   "python-frontmatter~=1.3.0",
   "rapidfuzz~=3.14.5",
   "rich~=15.0.0",
@@ -71,20 +72,21 @@ dependencies = [
   "textual~=8.2.8",
   "toml~=0.10.2",
   "tomlkit~=0.15.1",
+  "watchdog~=6.0.0",
 ]
 
 [project.optional-dependencies]
 docs = [
   "mike",
   "mkdocs-material",
-  "mkdocstrings[python]",
+  "mkdocstrings[python]>=1.0.8",
 ]
 performance = [
   "pathspec[re2]~=1.1.1",
 ]
 dev = [
   "pre-commit~=4.6.0",
-  "ruff~=0.16.0",
+  "ruff~=0.17.5",
   "ty>=0.0.65",
   "textual-dev",
 ]
