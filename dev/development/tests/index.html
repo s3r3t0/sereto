@@ -2422,6 +2422,24 @@
         
       
       
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tests
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
       <a href="./" class="md-nav__link md-nav__link--active">
         
   
@@ -2438,6 +2456,36 @@
   
 
       </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#security-lint-findings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Security lint findings
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
       
     </li>
   
@@ -2527,6 +2575,25 @@
     
   
   
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#security-lint-findings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Security lint findings
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
 </nav>
                   </div>
                 </div>
@@ -2551,13 +2618,16 @@
 </code></pre></div>
 <p>This will:</p>
 <ul>
-<li><strong>lint</strong> the code with <code>ruff</code></li>
-<li>perform <strong>type</strong> checking with <code>mypy</code></li>
+<li><strong>lint</strong> the code (<code>sereto</code> and <code>tests</code>) with <code>ruff</code>, including the <a href="https://docs.astral.sh/ruff/rules/#flake8-bandit-s">flake8-bandit</a> security rules</li>
+<li>perform <strong>type</strong> checking with <code>mypy</code> and <code>ty</code></li>
+<li>run the <strong>pre-commit</strong> hooks on all files</li>
 <li>run <strong>tests</strong> for several supported Python versions using <code>pytest</code></li>
 </ul>
 <p>The test matrix covers Python 3.12, 3.13, 3.14, and 3.15; the minimum supported version remains Python 3.12.
 Tox skips interpreters that are not installed locally. To test Python 3.15 specifically, run <code>tox -e py315</code>.
 CI also tests the locked dependencies on Python 3.15 without C/C++ compilers.</p>
+<h2 id="security-lint-findings">Security lint findings<a class="headerlink" href="#security-lint-findings" title="Permanent link">&para;</a></h2>
+<p>Fix the code rather than suppressing a security rule. If a finding is a false positive (e.g. HTML autoescaping for TeX templates), suppress it on that line with <code># noqa: S&lt;code&gt;</code> and explain why in a comment.</p>
 
 
 
