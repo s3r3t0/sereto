@@ -717,7 +717,7 @@ class FileConflictScreen(ModalScreen[bytes | None]):
                 code = shutil.which("code")
                 if code is None:
                     raise FileNotFoundError("The 'code' command was not found in PATH")
-                subprocess.run(
+                subprocess.run(  # noqa: S603
                     [code, str(path)],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
