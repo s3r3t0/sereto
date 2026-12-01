@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add a TUI for merging projects when `sereto unpack` detects an existing project with the same ID.
+
 ### Changed
 
 - Enforce Ruff security (flake8-bandit) rules and lint the test suite. Align the Ruff version across Tox, pre-commit, and the `dev` extra.
