@@ -3,6 +3,7 @@ from functools import total_ordering
 from typing import Annotated, Any, Self
 
 from pydantic import (
+    ConfigDict,
     GetJsonSchemaHandler,
     RootModel,
     ValidationError,
@@ -58,6 +59,8 @@ VersionPydanticAnnotation = Annotated[Version, _VersionPydanticAnnotation]
 
 @total_ordering
 class SeretoVersion(RootModel[VersionPydanticAnnotation]):
+    model_config = ConfigDict(revalidate_instances="always")
+
     root: VersionPydanticAnnotation
 
     @field_validator("root", mode="after")
@@ -164,6 +167,8 @@ VersionVPrefixPydanticAnnotation = Annotated[Version, _VersionVPrefixPydanticAnn
 
 @total_ordering
 class ProjectVersion(RootModel[VersionVPrefixPydanticAnnotation]):
+    model_config = ConfigDict(revalidate_instances="always")
+
     root: VersionVPrefixPydanticAnnotation
 
     @field_validator("root", mode="after")

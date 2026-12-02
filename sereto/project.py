@@ -115,6 +115,22 @@ class Project:
         """
         self._config = self._load_config()
 
+    def replace_config(self, edited: str) -> None:
+        """Validate and save edited JSON without loading the previous config."""
+        try:
+            model = ConfigModel.model_validate_json(edited, context={"project_path": self.path})
+        except ValidationError as exc:
+            raise SeretoValueError(f"invalid config\n\n{exc}") from exc
+
+        config = Config.from_model(
+            model,
+            path=self.config_path,
+            templates=self.settings.templates_path,
+            risk_due_dates=self.settings.risk_due_dates,
+        )
+        config.save()
+        self._config = config
+
     @validate_call
     def ensure_dir(self, relative_path: str | Path) -> Path:
         """Ensure a directory inside the project exists, creating it if necessary.

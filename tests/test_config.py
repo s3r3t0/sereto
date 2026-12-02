@@ -1,15 +1,24 @@
+import json
 import re
+from contextlib import contextmanager
+from dataclasses import replace
+from datetime import timedelta
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from unittest.mock import Mock
 
 import pytest
+from semver import Version
 
 from sereto.config import VersionConfig
 from sereto.enums import TargetExposure
 from sereto.exceptions import SeretoValueError
 from sereto.models.config import ConfigModel, validate_target_ids_unchanged
 from sereto.models.date import Date, DateRange, DateType, SeretoDate
-from sereto.models.person import PersonType
-from sereto.models.target import TargetDastModel, TargetMobileModel, TargetModel, TargetSastModel
-from sereto.models.version import ProjectVersion
+from sereto.models.person import Person, PersonType
+from sereto.models.target import TargetDastModel, TargetMobileModel, TargetModel, TargetSastModel, parse_target_model
+from sereto.models.version import ProjectVersion, SeretoVersion
+from sereto.target import Target
 
 TARGET_TEST_CONTEXT = {
     "categories": [
@@ -19,6 +28,737 @@ TARGET_TEST_CONTEXT = {
         "portal",
     ]
 }
+
+
+@pytest.fixture
+def persisted_config(tmp_path, monkeypatch):
+    class Settings:
+        categories = TARGET_TEST_CONTEXT["categories"]
+
+    monkeypatch.setattr("sereto.models.target.load_settings_function", Settings)
+    templates = tmp_path / "templates"
+    templates.mkdir()
+    target_path = tmp_path / "target_web"
+    target_path.mkdir()
+    (target_path / "findings.toml").write_text("", encoding="utf-8")
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "sereto_version": "0.9.0",
+                "version_configs": {
+                    "v1.0": {
+                        "id": "PRJ",
+                        "name": "Project",
+                        "version_description": "Initial",
+                        "targets": [{"id": "web", "category": "dast", "name": "Web"}],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return Config.load_from(path, templates=templates, risk_due_dates={}), templates
+
+
+@pytest.mark.parametrize("operation", ["validate", "save", "update_json", "update_model"])
+@pytest.mark.parametrize("invalid", ["person", "date_range"])
+def test_persistence_revalidates_nested_models(persisted_config, operation, invalid):
+    config, templates = persisted_config
+    original = config.path.read_bytes()
+    if invalid == "person":
+        config.last_config.people.append(Person(type="author").model_copy(update={"name": 123}))
+    else:
+        date_range = DateRange(start="01-Jan-2026", end="02-Jan-2026")
+        date_range = date_range.model_copy(update={"end": date_range.start})
+        config.last_config.dates.append(Date.model_construct(type=DateType.pentest_ongoing, date=date_range))
+
+    with pytest.raises(SeretoValueError, match="invalid config"):
+        if operation == "validate":
+            config.validate()
+        elif operation == "save":
+            config.save()
+        else:
+            model = config.to_model()
+            data = model if operation == "update_model" else model.model_dump_json(warnings=False)
+            config.update(data, templates=templates)
+
+    assert config.path.read_bytes() == original
+    assert not list(config.path.parent.glob(".config.json.*.tmp"))
+
+
+@pytest.mark.parametrize("operation", ["validate", "save"])
+@pytest.mark.parametrize("invalid", ["missing_directory", "wrong_directory", "target_version", "config_version"])
+def test_config_validation_rejects_inconsistent_target_state(persisted_config, invalid, operation):
+    config, _ = persisted_config
+    original = config.path.read_bytes()
+    target = config.last_config.targets[0]
+    match invalid:
+        case "missing_directory":
+            (target.path / "findings.toml").unlink()
+            target.path.rmdir()
+        case "wrong_directory":
+            target.path = config.path.parent / "other"
+            target.path.mkdir()
+        case "target_version":
+            target.version = ProjectVersion.from_str("v2.0")
+        case "config_version":
+            config.last_config.version = ProjectVersion.from_str("v2.0")
+
+    with pytest.raises((SeretoPathError, SeretoValueError)):
+        getattr(config, operation)()
+
+    assert config.path.read_bytes() == original
+
+
+@pytest.mark.parametrize("invalid", [None, "missing", "file", "wrong_path"])
+def test_target_validates_its_directory(persisted_config, invalid):
+    config, _ = persisted_config
+    target = config.last_config.targets[0]
+    original = config.path.read_bytes()
+    if invalid == "missing":
+        target.path = config.path.parent / "missing"
+    elif invalid == "file":
+        target.path = config.path
+    elif invalid == "wrong_path":
+        target.path = config.path.parent / "other"
+        target.path.mkdir()
+
+    if invalid is None:
+        target.validate(config.path.parent)
+    else:
+        with pytest.raises(SeretoPathError):
+            target.validate(config.path.parent)
+
+    assert config.path.read_bytes() == original
+
+
+@pytest.mark.parametrize("invalid", ["name", "locator", "document", "mobile"])
+def test_target_validation_revalidates_its_model(persisted_config, invalid):
+    config, _ = persisted_config
+    target = config.last_config.targets[0]
+    original = config.path.read_bytes()
+    payload = {"id": "web", "category": "dast", "name": "Web"}
+    if invalid == "name":
+        target.data = target.data.model_copy(update={"name": 123})
+    elif invalid == "locator":
+        target.data = target.data.model_copy(update={"locators": [{"type": "ip", "value": "invalid"}]})
+    elif invalid == "document":
+        target.data = target.data.model_copy(update={"documents": [{"type": "api", "value": 123}]})
+    else:
+        target.data = parse_target_model({**payload, "category": "mobile"}, context=TARGET_TEST_CONTEXT)
+        target.data.android = target.data.android.model_copy(update={"package_name": 123})
+
+    with pytest.raises(SeretoValueError, match="invalid target"):
+        target.validate(config.path.parent)
+
+    assert config.path.read_bytes() == original
+
+
+@pytest.mark.parametrize("invalid", ["name", "person", "date_range", "duplicate_targets"])
+def test_version_validation_revalidates_its_model(persisted_config, invalid):
+    config, _ = persisted_config
+    version_config = config.last_config
+    original = config.path.read_bytes()
+    if invalid == "name":
+        version_config.name = 123
+    elif invalid == "person":
+        version_config.people.append(Person(type="author").model_copy(update={"name": 123}))
+    elif invalid == "date_range":
+        date_range = DateRange.model_construct(start=SeretoDate("02-Jan-2026"), end=SeretoDate("01-Jan-2026"))
+        version_config.dates.append(Date.model_construct(type=DateType.pentest_ongoing, date=date_range))
+    else:
+        target = version_config.targets[0]
+        other = replace(target, data=target.data.model_copy(update={"id": "other"}))
+        other.path = config.path.parent / other.directory_name
+        other.path.mkdir()
+        version_config.targets.append(other)
+
+    with pytest.raises(SeretoValueError, match="invalid version config"):
+        version_config.validate(config.path.parent)
+
+    assert config.path.read_bytes() == original
+
+
+@pytest.mark.parametrize("owner", ["config", "version", "target"])
+@pytest.mark.parametrize("invalid", ["wrong_type", "root", "coercible_root"])
+def test_validation_rejects_invalid_runtime_versions(persisted_config, owner, invalid):
+    config, _ = persisted_config
+    original = config.path.read_bytes()
+    if owner == "config":
+        config.sereto_version = (
+            123
+            if invalid == "wrong_type"
+            else SeretoVersion.model_construct(
+                root="1.0.0" if invalid == "coercible_root" else Version(1, 0, 0, prerelease="rc")
+            )
+        )
+        validate = config.validate
+    else:
+        obj = config.last_config if owner == "version" else config.last_config.targets[0]
+        obj.version = (
+            123
+            if invalid == "wrong_type"
+            else ProjectVersion.model_construct(root="v1.0" if invalid == "coercible_root" else Version(1, 0, 1))
+        )
+
+        def validate():
+            obj.validate(config.path.parent)
+
+    with pytest.raises(SeretoValueError):
+        validate()
+
+    assert config.path.read_bytes() == original
+
+
+@pytest.mark.parametrize("owner,entrypoint", [("config", "config"), ("version", "version"), ("version", "config")])
+@pytest.mark.parametrize(
+    "policy",
+    [
+        [],
+        {"unknown": {Risk.high: timedelta(days=1)}},
+        {TargetExposure.external: {"unknown": timedelta(days=1)}},
+        {TargetExposure.external: {Risk.high: "P1D"}},
+        {TargetExposure.external: {Risk.high: 1}},
+    ],
+)
+def test_validation_rejects_invalid_runtime_deadline_policies(persisted_config, owner, entrypoint, policy):
+    config, _ = persisted_config
+    original = config.path.read_bytes()
+    obj = config if owner == "config" else config.last_config
+    obj.risk_due_dates = policy
+
+    with pytest.raises(SeretoValueError, match="risk_due_dates"):
+        if entrypoint == "config":
+            config.validate()
+        else:
+            config.last_config.validate(config.path.parent)
+
+    assert config.path.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "policy", [{}, {TargetExposure.external: {}}, {TargetExposure.internal: {Risk.low: timedelta(days=-1)}}]
+)
+def test_validation_preserves_existing_deadline_policy_rules(persisted_config, policy):
+    config, _ = persisted_config
+    config.risk_due_dates = policy
+    config.last_config.risk_due_dates = policy
+
+    config.validate()
+    config.last_config.validate(config.path.parent)
+
+    assert config.risk_due_dates is policy
+    assert config.last_config.risk_due_dates is policy
+
+
+@pytest.mark.parametrize(
+    "owner,invalid",
+    [
+        ("config", []),
+        ("config", {"v1.0": None}),
+        ("config", {ProjectVersion.from_str("v1.0"): None}),
+        ("version", ()),
+        ("version", [None]),
+        ("dates", ()),
+        ("dates", [{"type": "report_sent", "date": "01-Jan-2026"}]),
+        ("people", ()),
+        ("people", [{"type": "author", "name": "Author"}]),
+        ("target", {}),
+    ],
+)
+def test_validation_rejects_invalid_runtime_containers(persisted_config, owner, invalid):
+    config, _ = persisted_config
+    original = config.path.read_bytes()
+    if owner == "config":
+        config.version_configs = invalid
+    elif owner in {"version", "dates", "people"}:
+        setattr(config.last_config, "targets" if owner == "version" else owner, invalid)
+    else:
+        config.last_config.targets[0].data = invalid
+
+    with pytest.raises(SeretoValueError):
+        if owner == "config":
+            config.validate()
+        elif owner in {"version", "dates", "people"}:
+            config.last_config.validate(config.path.parent)
+        else:
+            config.last_config.targets[0].validate(config.path.parent)
+
+    assert config.path.read_bytes() == original
+
+
+@pytest.mark.parametrize("entrypoint", ["target", "version", "config"])
+def test_validation_rejects_target_ids_that_loading_would_regenerate(persisted_config, entrypoint):
+    config, _ = persisted_config
+    target = config.last_config.targets[0]
+    target.data = target.data.model_copy(update={"id": ""})
+    target.path = config.path.parent / "target_"
+    target.path.mkdir()
+
+    with pytest.raises(SeretoValueError, match="target ID"):
+        if entrypoint == "target":
+            target.validate(config.path.parent)
+        elif entrypoint == "version":
+            config.last_config.validate(config.path.parent)
+        else:
+            config.validate()
+
+
+@pytest.mark.parametrize("owner", ["config", "target"])
+def test_validation_rejects_invalid_runtime_paths(persisted_config, owner):
+    config, _ = persisted_config
+    obj = config if owner == "config" else config.last_config.targets[0]
+    obj.path = str(obj.path)
+
+    with pytest.raises(SeretoPathError, match="expected Path"):
+        if owner == "config":
+            config.validate()
+        else:
+            obj.validate(Path(config.path).parent)
+
+
+@pytest.mark.parametrize("root", ["v1.0", Version(1, 0, 1)])
+def test_validation_rejects_invalid_version_mapping_keys(persisted_config, root):
+    config, _ = persisted_config
+    config.version_configs = {ProjectVersion.model_construct(root=root): config.last_config}
+
+    with pytest.raises(SeretoValueError):
+        config.validate()
+
+
+def test_validation_rejects_mismatched_version_mapping_without_targets(persisted_config):
+    config, _ = persisted_config
+    config.last_config.targets.clear()
+    config.last_config.version = ProjectVersion.from_str("v2.0")
+
+    with pytest.raises(SeretoValueError, match="does not match its version key"):
+        config.validate()
+
+
+@pytest.mark.parametrize("entrypoint", ["config", "version"])
+def test_validation_parses_subtree_once(persisted_config, monkeypatch, entrypoint):
+    config, _ = persisted_config
+    target = config.last_config.targets[0]
+    date = Date(type=DateType.report_sent, date=SeretoDate("01-Jan-2026"))
+    person = Person(type="author", name="Author")
+    config.last_config.dates.append(date)
+    config.last_config.people.append(person)
+    model_type = ConfigModel if entrypoint == "config" else VersionConfigModel
+    parse = Mock(wraps=model_type.model_validate_json)
+
+    def unexpected_reparse(*args, **kwargs):
+        pytest.fail("Do not validate or construct child models separately")
+
+    if entrypoint == "config":
+        monkeypatch.setattr(VersionConfigModel, "model_validate_json", unexpected_reparse)
+    monkeypatch.setattr(model_type, "model_validate_json", parse)
+    monkeypatch.setattr(VersionConfig, "to_model", unexpected_reparse)
+    monkeypatch.setattr(Target, "validate", unexpected_reparse)
+    if entrypoint == "config":
+        snapshot = config.validate().version_configs[config.last_version]
+    else:
+        snapshot = config.last_config.validate(config.path.parent)
+
+    parse.assert_called_once()
+    assert snapshot.targets[0] == target.data and snapshot.targets[0] is not target.data
+    assert snapshot.dates[0] == date and snapshot.dates[0] is not date
+    assert snapshot.people[0] == person and snapshot.people[0] is not person
+
+
+@pytest.mark.parametrize("owner,cross_version", [("config", False), ("version", False), ("config", True)])
+def test_validation_rejects_shared_directories_through_symlinks(persisted_config, owner, cross_version):
+    config, _ = persisted_config
+    target = config.last_config.targets[0]
+    if cross_version:
+        version = ProjectVersion.from_str("v2.0")
+        other = replace(target, version=version)
+        other.path = config.path.parent / other.directory_name
+        config.version_configs[version] = replace(config.last_config, version=version, targets=[other])
+    else:
+        other = replace(target, data=target.data.model_copy(update={"id": "api", "name": "API"}))
+        other.path = config.path.parent / other.directory_name
+        config.last_config.targets.append(other)
+    other.path.symlink_to(target.path, target_is_directory=True)
+
+    with pytest.raises(SeretoPathError, match="shared by"):
+        if owner == "config":
+            config.validate()
+        else:
+            config.last_config.validate(config.path.parent)
+
+
+def test_version_validation_rejects_wrong_target_version(persisted_config):
+    config, _ = persisted_config
+    config.last_config.targets[0].version = ProjectVersion.from_str("v2.0")
+
+    with pytest.raises(SeretoValueError, match="has version v2.0, expected v1.0"):
+        config.last_config.validate(config.path.parent)
+
+
+def test_config_validation_returns_fresh_model_without_writing(persisted_config):
+    config, _ = persisted_config
+    original = config.path.read_bytes()
+    person = Person(type="author", name="Author")
+    config.last_config.people.append(person)
+    model = config.validate()
+
+    assert isinstance(model, ConfigModel)
+    assert model.version_configs[config.last_version].people[0] == person
+    assert model.version_configs[config.last_version].people[0] is not person
+    assert model.sereto_version.root is not config.sereto_version.root
+    assert next(iter(model.version_configs)).root is not config.last_version.root
+    assert config.path.read_bytes() == original
+
+
+def test_config_validation_returns_reloadable_data_without_validating_findings(persisted_config):
+    config, _ = persisted_config
+    config.last_config.targets[0].findings = None
+
+    snapshot = config.validate()
+
+    reparsed = ConfigModel.model_validate_json(
+        snapshot.model_dump_json(warnings="error"), context={"project_path": config.path.parent}
+    )
+    assert reparsed == snapshot
+
+
+@pytest.mark.parametrize("operation", ["validate", "save"])
+def test_config_validates_each_target_once(persisted_config, monkeypatch, operation):
+    config, _ = persisted_config
+    target = config.last_config.targets[0]
+    other = replace(target, data=target.data.model_copy(update={"id": "api", "name": "API"}))
+    other.path = config.path.parent / other.directory_name
+    other.path.mkdir()
+    config.last_config.targets.append(other)
+    checks = []
+    for item in config.last_config.targets:
+        check = Mock(wraps=item.check_runtime)
+        monkeypatch.setattr(item, "check_runtime", check)
+        checks.append(check)
+
+    getattr(config, operation)()
+
+    for check in checks:
+        check.assert_called_once_with(config.path.parent, expected_version=config.last_version)
+
+
+def test_save_uses_the_validated_model_once(persisted_config, monkeypatch):
+    config, _ = persisted_config
+    validate = Mock(wraps=config.validate)
+    monkeypatch.setattr(config, "validate", validate)
+
+    config.save()
+
+    validate.assert_called_once_with()
+
+
+def test_save_does_not_replace_a_directory(persisted_config):
+    config, _ = persisted_config
+    config.path.unlink()
+    config.path.mkdir()
+
+    with pytest.raises(SeretoPathError, match="already exists"):
+        config.save()
+
+    assert config.path.is_dir()
+
+
+def test_update_saves_replacement_before_updating_live_state(persisted_config, monkeypatch):
+    config, templates = persisted_config
+    replacement = config.to_model()
+    replacement.version_configs[config.last_version].name = "Updated"
+    save = Config.save
+    saved = []
+
+    def save_candidate(candidate):
+        assert candidate is not config
+        assert config.last_config.name == "Project"
+        save(candidate)
+        saved.append(candidate)
+
+    monkeypatch.setattr(Config, "save", save_candidate)
+
+    config.update(replacement, templates=templates)
+
+    assert len(saved) == 1
+    assert config.last_config is saved[0].last_config
+    assert json.loads(config.path.read_text())["version_configs"]["v1.0"]["name"] == "Updated"
+
+
+@pytest.mark.parametrize("operation", ["save", "update"])
+@pytest.mark.parametrize("failure", ["write", "fsync", "replace"])
+def test_persistence_failure_preserves_file_and_live_state(persisted_config, monkeypatch, operation, failure):
+    config, templates = persisted_config
+    original = config.path.read_bytes()
+    original_versions = config.version_configs
+    candidate = config.to_model()
+    candidate.version_configs[config.last_version].name = "Updated"
+
+    def fail(*args, **kwargs):
+        raise OSError("simulated persistence failure")
+
+    match failure:
+        case "write":
+
+            @contextmanager
+            def failing_file(*args, **kwargs):
+                with NamedTemporaryFile(*args, **kwargs) as temporary:
+                    write = temporary.write
+
+                    def partial_write(content):
+                        write(content[:10])
+                        temporary.flush()
+                        fail()
+
+                    temporary.write = partial_write
+                    yield temporary
+
+            monkeypatch.setattr("sereto.config.NamedTemporaryFile", failing_file, raising=False)
+        case "fsync":
+            monkeypatch.setattr("sereto.config.fsync", fail, raising=False)
+        case "replace":
+            monkeypatch.setattr(Path, "replace", fail)
+
+    with pytest.raises(SeretoPathError, match="simulated persistence failure"):
+        if operation == "save":
+            config.save()
+        else:
+            config.update(candidate, templates=templates)
+
+    assert config.path.read_bytes() == original
+    assert config.version_configs is original_versions
+    assert config.last_config.name == "Project"
+    assert not list(config.path.parent.glob(".config.json.*.tmp"))
+
+
+def test_save_preserves_permissions_and_symlinks(persisted_config):
+    config, _ = persisted_config
+    destination = config.path
+    destination.chmod(0o640)
+    link = destination.parent / "linked-config.json"
+    link.symlink_to(destination.name)
+    config.path = link
+    config.last_config.name = "Updated"
+
+    config.save()
+
+    assert link.is_symlink()
+    assert destination.stat().st_mode & 0o777 == 0o640
+    assert json.loads(destination.read_text())["version_configs"]["v1.0"]["name"] == "Updated"
+    assert not list(destination.parent.glob(".config.json.*.tmp"))
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_save_writes_reloadable_config_without_reloading_findings(persisted_config, monkeypatch, existing):
+    config, templates = persisted_config
+    if not existing:
+        config.path.unlink()
+
+    with monkeypatch.context() as patch:
+
+        def unexpected_load(*args, **kwargs):
+            pytest.fail("Saving should not reload findings")
+
+        patch.setattr(Target, "load", unexpected_load)
+        config.save()
+
+    assert config.path.read_bytes().endswith(b"\n")
+    restored = Config.load_from(config.path, templates=templates, risk_due_dates={})
+    assert restored.to_model() == config.to_model()
+    assert not list(config.path.parent.glob(".config.json.*.tmp"))
+
+
+@pytest.mark.parametrize("category", ["dast", "sast", "mobile", "portal"])
+def test_save_preserves_nested_data_and_target_subtypes(persisted_config, category):
+    config, templates = persisted_config
+    config.last_config.targets[0].data = parse_target_model(
+        {
+            "id": "web",
+            "category": category,
+            "name": "Web",
+            "locators": [
+                {"type": "url", "value": "https://example.com/"},
+                {"type": "ip", "value": "192.0.2.1"},
+            ],
+            "documents": [{"type": "api", "value": "openapi.json"}],
+            "custom": {"enabled": True},
+        },
+        context=TARGET_TEST_CONTEXT,
+    )
+    config.last_config.people.append(Person(type="author", name="Author", email="author@example.com"))
+    config.last_config.dates.extend(
+        [
+            Date(type=DateType.report_sent, date=SeretoDate("03-Jan-2026")),
+            Date(
+                type=DateType.pentest_ongoing,
+                date=DateRange(start="01-Jan-2026", end="02-Jan-2026"),
+            ),
+        ]
+    )
+
+    config.save()
+
+    restored = Config.load_from(config.path, templates=templates, risk_due_dates={})
+    assert restored.to_model() == config.to_model()
+    assert type(restored.last_config.targets[0].data) is type(config.last_config.targets[0].data)
+
+
+def test_save_allows_targets_added_through_runtime_workflow(persisted_config):
+    config, templates = persisted_config
+    path = config.path.parent / "target_new"
+    path.mkdir()
+    (path / "findings.toml").write_text("", encoding="utf-8")
+    target = Target.load(
+        data=parse_target_model(
+            {"id": "new", "category": "dast", "name": "New"},
+            context=TARGET_TEST_CONTEXT,
+        ),
+        path=path,
+        version=config.last_version,
+        templates=templates,
+    )
+    config.last_config.add_target(target)
+
+    config.save()
+
+    restored = Config.load_from(config.path, templates=templates, risk_due_dates={})
+    assert [target.data.id for target in restored.last_config.targets] == ["web", "new"]
+
+
+def test_update_replaces_state_only_after_successful_save(persisted_config):
+    config, templates = persisted_config
+    previous = config.last_config
+    candidate = config.to_model()
+    candidate.version_configs[config.last_version].name = "Updated"
+
+    config.update(candidate, templates=templates)
+
+    assert config.last_config is not previous
+    assert previous.name == "Project"
+    assert config.last_config.name == "Updated"
+    assert Config.load_from(config.path, templates=templates, risk_due_dates={}).last_config.name == "Updated"
+
+
+def test_update_still_rejects_changed_target_ids(persisted_config):
+    config, templates = persisted_config
+    original = config.path.read_bytes()
+    candidate = json.loads(config.to_model().model_dump_json())
+    candidate["version_configs"]["v1.0"]["targets"][0]["id"] = "other"
+
+    with pytest.raises(SeretoValueError, match="Target IDs cannot be changed"):
+        config.update(json.dumps(candidate), templates=templates)
+
+    assert config.path.read_bytes() == original
+    assert config.last_config.targets[0].data.id == "web"
+
+
+def test_save_still_rejects_shared_target_directories(persisted_config):
+    config, _ = persisted_config
+    original = config.path.read_bytes()
+    config.last_config.targets.append(replace(config.last_config.targets[0]))
+
+    with pytest.raises(SeretoPathError, match="shared by"):
+        config.save()
+
+    assert config.path.read_bytes() == original
+
+
+@pytest.mark.parametrize("second_version", ["v1.0", "v2.0"])
+@pytest.mark.parametrize("shared_directory", [False, True])
+def test_validate_target_directories_identifies_conflicting_targets(tmp_path, second_version, shared_directory):
+    configs = {}
+    for target_id, version_str in [("api", "v1.0"), ("web", second_version)]:
+        version = ProjectVersion.from_str(version_str)
+        path = tmp_path / ("shared" if shared_directory else target_id)
+        target = Target(
+            data=TargetModel.model_validate(
+                {"id": target_id, "category": "dast", "name": target_id}, context=TARGET_TEST_CONTEXT
+            ),
+            findings=Findings(groups=[], target_dir=path, target_locators=[]),
+            path=path,
+            version=version,
+        )
+        if version not in configs:
+            configs[version] = VersionConfig(
+                version=version, id="PRJ", name="Project", version_description="Desc", risk_due_dates={}
+            )
+        configs[version].targets.append(target)
+
+    if shared_directory:
+        with pytest.raises(SeretoPathError) as exc:
+            _validate_target_directories(configs.values())
+        assert str(exc.value) == (
+            f"Target directory '{(tmp_path / 'shared').resolve()}' is shared by "
+            f"target 'api' in v1.0 and target 'web' in {second_version}. "
+            "Each target needs a separate directory; use 'target_<id>_<version>'."
+        )
+    else:
+        _validate_target_directories(configs.values())
+
+
+@pytest.mark.parametrize("version,suffix", [("v1.0", ""), ("v2.0", "_v2.0")])
+@pytest.mark.parametrize("swapped_ids", [False, True])
+def test_config_model_rejects_ambiguous_target_directories(tmp_path, version, suffix, swapped_ids):
+    targets = [{"category": "dast", "name": "Alpha", "id": "dast_beta"}]
+    if swapped_ids:
+        targets.append({"category": "dast", "name": "Beta", "id": "dast_alpha"})
+    for name in ("alpha", "beta"):
+        directory = tmp_path / f"target_dast_{name}{suffix}"
+        directory.mkdir()
+        (directory / "findings.toml").write_text(f'name = "{name}"\n')
+    payload = {
+        "sereto_version": "0.9.0",
+        "version_configs": {
+            version: {"id": "PRJ", "name": "Project", "version_description": "Initial", "targets": targets}
+        },
+    }
+    config_path = tmp_path / "config.json"
+    original = json.dumps(payload)
+    config_path.write_text(original)
+
+    with pytest.raises(SeretoValueError, match="ambiguous target directories") as exc:
+        ConfigModel.load_from(config_path)
+
+    assert f"target_dast_alpha{suffix}" in str(exc.value)
+    assert f"target_dast_beta{suffix}" in str(exc.value)
+    assert config_path.read_text() == original
+    for name in ("alpha", "beta"):
+        assert (tmp_path / f"target_dast_{name}{suffix}" / "findings.toml").read_text() == f'name = "{name}"\n'
+
+
+@pytest.mark.parametrize("version,suffix", [("v1.0", ""), ("v2.0", "_v2.0")])
+@pytest.mark.parametrize(
+    "old_id,directory_id",
+    [
+        ("arbitrary_metadata", "dast_alpha"),
+        ("dast_alpha", "dast_alpha"),
+        ("stable_id", "stable_id"),
+        (None, "dast_alpha"),
+        ("invalid legacy id", "dast_alpha"),
+    ],
+)
+def test_config_model_preserves_unambiguous_target_directories(tmp_path, version, suffix, old_id, directory_id):
+    (tmp_path / f"target_{directory_id}{suffix}").mkdir()
+    payload = {
+        "sereto_version": "0.9.0",
+        "version_configs": {
+            version: {
+                "id": "PRJ",
+                "name": "Project",
+                "version_description": "Initial",
+                "targets": [{"category": "dast", "name": "Alpha", "id": old_id}],
+            }
+        },
+    }
+    context = {**TARGET_TEST_CONTEXT, "project_path": tmp_path}
+
+    config = ConfigModel.model_validate(payload, context=context)
+    reloaded = ConfigModel.model_validate_json(config.model_dump_json(), context=context)
+
+    assert config.version_configs[ProjectVersion.from_str(version)].targets[0].id == directory_id
+    assert reloaded.version_configs[ProjectVersion.from_str(version)].targets[0].id == directory_id
+    assert payload["version_configs"][version]["targets"][0]["id"] == old_id
 
 
 def test_config_model_loads_legacy_dast_target_as_dast_model():
