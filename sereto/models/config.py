@@ -70,8 +70,9 @@ class ConfigModel(SeretoBaseModel):
     def adopt_existing_target_directories(cls, value: Any, info: ValidationInfo) -> Any:
         """Adopt existing target directories with legacy naming conventions.
 
-        Preserve IDs with existing target_<id> directories, otherwise adopt normalized
-        category/name IDs regardless of any previous ID. Leave missing-ID generation to the target model.
+        Reject conflicting ID-based and category/name directories rather than guessing
+        whether the configuration has already been migrated. Otherwise preserve existing
+        ID-based directories or adopt legacy directories. Leave missing-ID generation to the target model.
         """
         project_path = info.context.get("project_path") if info.context else None
         if not isinstance(project_path, Path) or not isinstance(value, dict):
@@ -90,25 +91,29 @@ class ConfigModel(SeretoBaseModel):
                     continue
                 target = dict(cast(dict[str, Any], target))
                 old_id = target.get("id")
-                existing_id_directory = (
-                    isinstance(old_id, str)
-                    and re.fullmatch(TARGET_ID_PATTERN, old_id) is not None
-                    and (project_path / target_directory_name(old_id, project_version)).is_dir()
+                id_directory_name = (
+                    target_directory_name(old_id, project_version)
+                    if isinstance(old_id, str) and re.fullmatch(TARGET_ID_PATTERN, old_id) is not None
+                    else None
                 )
-                if (
-                    not existing_id_directory  # Preserve valid existing ID and its directory
-                    and isinstance(target.get("category"), str)
-                    and isinstance(target.get("name"), str)
-                ):
+                existing_id_directory = id_directory_name is not None and (project_path / id_directory_name).is_dir()
+                if isinstance(target.get("category"), str) and isinstance(target.get("name"), str):
                     legacy_id = lower_alphanum(f"{target['category']}_{target['name']}")
                     legacy_name = target_directory_name(legacy_id, project_version)
-                    # Only adopt the legacy ID if the corresponding legacy directory exists
                     if (project_path / legacy_name).is_dir():
-                        # Adopt the legacy ID and leave the existing directory untouched
-                        target["id"] = legacy_id
-                        logger.info(
-                            "Adopting target directory '{}' with ID '{}' in {}", legacy_name, legacy_id, version
-                        )
+                        if existing_id_directory and old_id != legacy_id:
+                            raise ValueError(
+                                f"Ambiguous target directories for target {target['name']!r} in {version}: "
+                                f"both ID-based '{id_directory_name}' "
+                                f"and legacy '{legacy_name}' exist. "
+                                "Cannot determine whether the configuration has already been migrated. "
+                                "Verify and resolve the ambiguity manually."
+                            )
+                        if not existing_id_directory:
+                            target["id"] = legacy_id
+                            logger.info(
+                                "Adopting target directory '{}' with ID '{}' in {}", legacy_name, legacy_id, version
+                            )
                 targets.append(target)
             versions[version] = {**config, "targets": targets}
         return versions

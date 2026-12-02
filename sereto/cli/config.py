@@ -43,7 +43,7 @@ def edit_config(
     """Edit the configuration file in default CLI editor.
 
     When `non_interactive` is True, the config is updated from `extra_json` without opening an editor.
-    Otherwise, a copy is opened in the default editor.
+    Otherwise, the original text is opened in the default editor, even if it is invalid.
 
     Args:
         project: Project's representation.
@@ -55,7 +55,7 @@ def edit_config(
     config = project.config_path
 
     # If the config file does not exist, create it with default values
-    if not config.is_file():
+    if not config.exists():
         Config(
             sereto_version=SeretoVersion.from_str(sereto_ver),
             version_configs={
@@ -71,8 +71,8 @@ def edit_config(
             risk_due_dates=project.settings.risk_due_dates,
         ).save()
 
-    current = project.config
     if non_interactive:
+        current = project.config
         if extra_json is None:
             raise SeretoValueError("'--extra' is required in non-interactive mode.")
         try:
@@ -98,16 +98,12 @@ def edit_config(
             else:
                 raise SeretoValueError(f"Unknown config field: '{key}'")
 
-        edited = json.dumps(candidate)
+        current.update(json.dumps(candidate), templates=project.settings.templates_path)
     else:
-        editor_result = click.edit(text=current.to_model().model_dump_json(indent=2) + "\n", extension=".json")
-        if editor_result is None:
-            # No changes made
-            return
-        edited = editor_result
-
-    # Validate and apply the edited configuration
-    current.update(edited, templates=project.settings.templates_path)
+        edited = click.edit(text=config.read_bytes().decode("utf-8"), extension=".json")
+        if edited is not None:
+            # Changes have been made in the editor, try replace the config with the edited
+            project.replace_config(edited)
 
 
 @validate_call
