@@ -4,13 +4,14 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Self, TypeVar
 
-from pydantic import DirectoryPath, validate_call
+from pydantic import DirectoryPath, ValidationError, validate_call
 from typing_extensions import ParamSpec
 
 from sereto.config import Config, VersionConfig
 from sereto.enums import Risk, TargetExposure
 from sereto.exceptions import SeretoPathError, SeretoValueError
 from sereto.logging import logger
+from sereto.models.config import ConfigModel
 from sereto.models.person import Person
 from sereto.models.settings import Settings
 from sereto.models.version import ProjectVersion, SeretoVersion
@@ -66,6 +67,22 @@ class Project:
             Exception: If loading fails. The previously cached configuration is kept intact.
         """
         self._config = self._load_config()
+
+    def replace_config(self, edited: str) -> None:
+        """Validate and save edited JSON without loading the previous config."""
+        try:
+            model = ConfigModel.model_validate_json(edited, context={"project_path": self.path})
+        except ValidationError as exc:
+            raise SeretoValueError(f"invalid config\n\n{exc}") from exc
+
+        config = Config.from_model(
+            model,
+            path=self.config_path,
+            templates=self.settings.templates_path,
+            risk_due_dates=self.settings.risk_due_dates,
+        )
+        config.save()
+        self._config = config
 
     @validate_call
     def ensure_dir(self, relative_path: str | Path) -> Path:

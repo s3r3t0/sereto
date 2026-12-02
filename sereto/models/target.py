@@ -187,11 +187,13 @@ _TARGET_ADAPTER = TypeAdapter(AnyTargetModel)
 
 
 def parse_target_model(
-    data: AnyTargetModel | Mapping[str, Any],
+    data: str | AnyTargetModel | Mapping[str, Any],
     *,
     context: dict[str, Any] | None = None,
 ) -> AnyTargetModel:
-    """Parse raw target data into the correct target model subtype."""
+    """Validate JSON text, a mapping, or a target model against the category-selected schema."""
+    if isinstance(data, str):
+        return _TARGET_ADAPTER.validate_json(data, context=context)
     if not isinstance(data, TargetModel | Mapping):
-        raise TypeError("target data must be a mapping or TargetModel instance")
+        raise TypeError("target data must be JSON text, a mapping, or a TargetModel instance")
     return _TARGET_ADAPTER.validate_python(data, context=context)

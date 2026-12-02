@@ -1,24 +1,38 @@
+import json
 import operator
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import timedelta
 from functools import reduce
 from pathlib import Path
 from typing import Literal, Self, overload
 
-from pydantic import DirectoryPath, FilePath, NonNegativeInt, ValidationError, validate_call
+from pydantic import DirectoryPath, FilePath, InstanceOf, NonNegativeInt, TypeAdapter, ValidationError, validate_call
+from pydantic_core import PydanticSerializationError
 
 from sereto.enums import Risk, TargetExposure
 from sereto.exceptions import SeretoConflictError, SeretoPathError, SeretoValueError
-from sereto.logging import logger
 from sereto.models.config import ConfigModel, VersionConfigModel
 from sereto.models.date import Date, DateRange, DateType, SeretoDate
 from sereto.models.person import Person, PersonType
 from sereto.models.target import TargetModel, parse_target_model, target_directory_name
-from sereto.models.version import ProjectVersion, SeretoVersion
+from sereto.models.version import ProjectVersion, SeretoVersion, validate_version
 from sereto.risk import Risks
+from sereto.sereto_types import TypeRiskDueDates
 from sereto.target import Target
+
+# First line validation checks
+_RISK_DUE_DATES_ADAPTER = TypeAdapter(TypeRiskDueDates)
+_TARGETS_ADAPTER = TypeAdapter(list[InstanceOf[Target]])
+_DATES_ADAPTER = TypeAdapter(list[InstanceOf[Date]])
+_PEOPLE_ADAPTER = TypeAdapter(list[InstanceOf[Person]])
+
+
+def _validate_runtime_field[T](value: object, adapter: TypeAdapter[T], name: str) -> None:
+    try:
+        adapter.validate_python(value, strict=True)
+    except ValidationError as exc:
+        raise SeretoValueError(f"invalid {name}\n\n{exc}") from exc
 
 
 @dataclass
@@ -27,13 +41,14 @@ class VersionConfig:
     id: str
     name: str
     version_description: str
-    risk_due_dates: dict[TargetExposure, dict[Risk, timedelta]]
+    risk_due_dates: TypeRiskDueDates
     targets: list[Target] = field(default_factory=list)
     dates: list[Date] = field(default_factory=list)
     people: list[Person] = field(default_factory=list)
 
     @validate_call
     def to_model(self) -> VersionConfigModel:
+        """Convert to a file model without checking the full working state."""
         return VersionConfigModel(
             id=self.id,
             name=self.name,
@@ -43,6 +58,38 @@ class VersionConfig:
             people=self.people,
         )
 
+    def validate(self, project_path: Path) -> VersionConfigModel:
+        """Check runtime config fields and return a freshly validated config-file snapshot."""
+        self._check_runtime(project_path)
+        _validate_target_directories((self,))
+        try:
+            return VersionConfigModel.model_validate_json(json.dumps(self._config_payload()))
+        except (ValidationError, PydanticSerializationError, TypeError) as exc:
+            raise SeretoValueError(f"invalid version config\n\n{exc}") from exc
+
+    def _check_runtime(self, project_path: Path) -> None:
+        validate_version(self.version, ProjectVersion)
+        _validate_runtime_field(self.risk_due_dates, _RISK_DUE_DATES_ADAPTER, "risk_due_dates")
+        _validate_runtime_field(self.targets, _TARGETS_ADAPTER, "version config targets")
+        _validate_runtime_field(self.dates, _DATES_ADAPTER, "version config dates")
+        _validate_runtime_field(self.people, _PEOPLE_ADAPTER, "version config people")
+        try:
+            for target in self.targets:
+                target.check_runtime(project_path, expected_version=self.version)
+        except SeretoValueError as exc:
+            raise SeretoValueError(f"invalid version config\n\n{exc}") from exc
+
+    def _config_payload(self) -> dict[str, object]:
+        """Collect JSON-ready field values without constructing intermediate models."""
+        return {
+            "id": self.id,
+            "name": self.name,
+            "version_description": self.version_description,
+            "targets": [target.data.model_dump(mode="json", warnings="error") for target in self.targets],
+            "dates": [date.model_dump(mode="json", warnings="error") for date in self.dates],
+            "people": [person.model_dump(mode="json", warnings="error") for person in self.people],
+        }
+
     @classmethod
     @validate_call
     def from_model(
@@ -51,7 +98,7 @@ class VersionConfig:
         version: ProjectVersion,
         project_path: DirectoryPath,
         templates: DirectoryPath,
-        risk_due_dates: dict[TargetExposure, dict[Risk, timedelta]],
+        risk_due_dates: TypeRiskDueDates,
     ) -> Self:
         targets: list[Target] = []
         for target in model.targets:
@@ -487,17 +534,23 @@ class VersionConfig:
         return f"{self.id} - Statement of Work{version}.pdf"
 
 
+_VERSION_CONFIGS_ADAPTER = TypeAdapter(dict[InstanceOf[ProjectVersion], InstanceOf[VersionConfig]])
+
+
 def _validate_target_directories(configs: Iterable[VersionConfig]) -> None:
-    seen: dict[Path, ProjectVersion] = {}
+    """Reject resolved target paths shared across version configs without checking existence."""
+    seen: dict[Path, tuple[str, ProjectVersion]] = {}
     for config in configs:
         for target in config.targets:
             path = target.path.resolve()
             if path in seen:
+                previous_id, previous_version = seen[path]
                 raise SeretoPathError(
-                    f"Target directory '{path}' is shared by {seen[path]} and {config.version}. "
+                    f"Target directory '{path}' is shared by target {previous_id!r} in {previous_version} "
+                    f"and target {target.data.id!r} in {config.version}. "
                     "Each target needs a separate directory; use 'target_<id>_<version>'."
                 )
-            seen[path] = config.version
+            seen[path] = (target.data.id, config.version)
 
 
 @dataclass
@@ -505,7 +558,7 @@ class Config:
     sereto_version: SeretoVersion
     version_configs: dict[ProjectVersion, VersionConfig]
     path: FilePath
-    risk_due_dates: dict[TargetExposure, dict[Risk, timedelta]]
+    risk_due_dates: TypeRiskDueDates
     # Content of the file when this configuration was loaded or last saved, `None` if the file did not exist
     _disk_content: bytes | None = field(default=None, repr=False, compare=False)
 
@@ -516,11 +569,23 @@ class Config:
 
     @classmethod
     @validate_call
-    def load_from(
-        cls, path: FilePath, templates: DirectoryPath, risk_due_dates: dict[TargetExposure, dict[Risk, timedelta]]
-    ) -> Self:
+    def load_from(cls, path: FilePath, templates: DirectoryPath, risk_due_dates: TypeRiskDueDates) -> Self:
         config, content = ConfigModel.load_with_content(path)
+        return cls.from_model(config, path, templates, risk_due_dates, disk_content=content)
 
+    @classmethod
+    def from_model(
+        cls,
+        config: ConfigModel,
+        path: Path,
+        templates: DirectoryPath,
+        risk_due_dates: TypeRiskDueDates,
+        disk_content: bytes | None = None,
+    ) -> Self:
+        """Build a working configuration from a config-file model.
+
+        `disk_content` is the file content the model was parsed from; if omitted, the current file content is used.
+        """
         return cls(
             sereto_version=config.sereto_version,
             version_configs={
@@ -535,10 +600,11 @@ class Config:
             },
             path=path,
             risk_due_dates=risk_due_dates,
-            _disk_content=content,
+            _disk_content=disk_content,
         )
 
     def to_model(self) -> ConfigModel:
+        """Convert to a file model without checking the full working state."""
         return ConfigModel(
             sereto_version=self.sereto_version,
             version_configs={version: config.to_model() for version, config in self.version_configs.items()},
@@ -547,68 +613,90 @@ class Config:
     def _read_disk_content(self) -> bytes | None:
         try:
             return self.path.read_bytes()
-        except FileNotFoundError:
+        except (FileNotFoundError, IsADirectoryError):
             return None
 
+    def validate(self) -> ConfigModel:
+        """Return a detached, validated config-file snapshot after checking runtime config state.
+
+        This does not write to disk or validate findings; findings are stored in separate files.
+        """
+        self._check_runtime()
+        try:
+            payload = {
+                "sereto_version": str(self.sereto_version),
+                "version_configs": {
+                    str(version): config._config_payload() for version, config in self.version_configs.items()
+                },
+            }
+            return ConfigModel.model_validate_json(json.dumps(payload))
+        except (ValidationError, PydanticSerializationError, TypeError) as exc:
+            raise SeretoValueError(f"invalid config\n\n{exc}") from exc
+
+    def _check_runtime(self) -> None:
+        if not isinstance(self.path, Path):
+            raise SeretoPathError("invalid config path: expected Path")
+        validate_version(self.sereto_version, SeretoVersion)
+        _validate_runtime_field(self.risk_due_dates, _RISK_DUE_DATES_ADAPTER, "risk_due_dates")
+        _validate_runtime_field(self.version_configs, _VERSION_CONFIGS_ADAPTER, "config version_configs")
+        for version, config in self.version_configs.items():
+            validate_version(version, ProjectVersion)
+            config._check_runtime(self.path.parent)
+            if config.version != version:
+                raise SeretoValueError(
+                    f"Configuration version {config.version} does not match its version key {version}."
+                )
+        _validate_target_directories(self.version_configs.values())
+
     def save(self) -> None:
-        """Write the configuration to its file.
+        """Validate the current state and create or update the config file.
+
+        Validation failures leave the file unchanged. This does not undo mutations already
+        made to the in-memory configuration.
+        """
+        self._write_snapshot(self.validate())
+
+    def update(self, data: str | ConfigModel, templates: DirectoryPath) -> None:
+        """Validate and persist an edit before updating both the file on disk and live configuration."""
+        try:
+            payload = data.model_dump_json(warnings="error") if isinstance(data, ConfigModel) else data
+            model = ConfigModel.model_validate_json(payload)
+        except (ValidationError, PydanticSerializationError) as exc:
+            raise SeretoValueError(f"invalid config\n\n{exc}") from exc
+
+        for version in self.version_configs.keys() & model.version_configs.keys():
+            existing_ids = {target.data.id for target in self.version_configs[version].targets}
+            if any(target.id not in existing_ids for target in model.version_configs[version].targets):
+                raise SeretoValueError("Target IDs cannot be changed.")
+
+        updated = self.from_model(model, self.path, templates, self.risk_due_dates, disk_content=self._disk_content)
+        updated.save()
+
+        self.sereto_version = updated.sereto_version
+        self.version_configs = updated.version_configs
+        self._disk_content = updated._disk_content
+
+    def _write_snapshot(self, model: ConfigModel) -> None:
+        """Write the given configuration model to the config file, creating it if missing.
 
         Raises:
             SeretoConflictError: If the file changed on disk since this configuration was loaded (or last saved), so
                 saving would silently overwrite those changes. Reload the configuration and apply the change again.
         """
-        if self._read_disk_content() != self._disk_content:
+        current = self._read_disk_content()
+        # A file removed in the meantime is simply recreated, nothing on disk would be overwritten
+        if current is not None and current != self._disk_content:
             raise SeretoConflictError(
                 f"'{self.path}' was changed outside of this session since it was loaded; reload it and try again"
             )
-        content = (self.to_model().model_dump_json(indent=2) + "\n").encode("utf-8")
-        _validate_target_directories(self.version_configs.values())
-        self.path.write_bytes(content)
+        content = (model.model_dump_json(indent=2) + "\n").encode("utf-8")
+        mode = "wb" if self.path.is_file() else "xb"
+        try:
+            with self.path.open(mode) as file:
+                file.write(content)
+        except FileExistsError as exc:
+            raise SeretoPathError(f"Cannot create configuration file: '{self.path}' already exists.") from exc
         self._disk_content = content
-        
-    def update(self, data: str | ConfigModel, templates: DirectoryPath) -> None:
-        """Validate JSON or model data, then save and apply configuration changes."""
-        try:
-            model = ConfigModel.model_validate_json(data.model_dump_json() if isinstance(data, ConfigModel) else data)
-        except ValidationError as exc:
-            raise SeretoValueError(f"invalid config\n\n{exc}") from exc
-
-        for new_version, new_version_config in model.version_configs.items():
-            if new_version not in self.version_configs:
-                continue
-            # Same version in both - check that target IDs are not changed since they are considered immutable
-            existing_ids = {target.data.id for target in self.version_configs[new_version].targets}
-            if any(target.id not in existing_ids for target in new_version_config.targets):
-                raise SeretoValueError("Target IDs cannot be changed.")
-
-        updated = Config(
-            sereto_version=model.sereto_version,
-            version_configs={
-                version: VersionConfig.from_model(
-                    model=version_config,
-                    version=version,
-                    project_path=self.path.parent,
-                    templates=templates,
-                    risk_due_dates=self.risk_due_dates,
-                )
-                for version, version_config in model.version_configs.items()
-            },
-            path=self.path,
-            risk_due_dates=self.risk_due_dates,
-        )
-        original_content = self.path.read_bytes()
-        try:
-            updated.save()
-        except OSError as exc:
-            try:
-                # Attempt to restore the original configuration content in case of failure
-                self.path.write_bytes(original_content)
-            except OSError as rollback_exc:
-                logger.error("Failed to restore configuration '{}': {}", self.path, rollback_exc)
-            raise SeretoPathError(f"Failed to apply configuration edit: {exc}") from exc
-
-        self.sereto_version = updated.sereto_version
-        self.version_configs = updated.version_configs
 
     @property
     def versions(self) -> list[ProjectVersion]:

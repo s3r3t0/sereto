@@ -1,10 +1,11 @@
+from datetime import timedelta
 from typing import Annotated, Any
 
 from annotated_types import Len
 from pydantic import SecretBytes, SecretStr, Strict, StringConstraints
 from pydantic.functional_validators import AfterValidator, BeforeValidator
 
-from sereto.enums import Risk
+from sereto.enums import Risk, TargetExposure
 
 __all__ = [
     "TypeProjectId",
@@ -17,7 +18,11 @@ __all__ = [
     "TypeSalt16B",
     "TypeRisk",
     "TypeRiskOptional",
+    "TypeRiskDueDates",
 ]
+
+TypeRiskDueDates = dict[TargetExposure, dict[Risk, timedelta]]
+"""Remediation allowances by exposure and risk; empty mappings and any timedeltas are permitted."""
 
 
 TypeProjectId = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9._-]{1,20}$", strict=True)]

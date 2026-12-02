@@ -3,8 +3,10 @@ from functools import total_ordering
 from typing import Annotated, Any, Self
 
 from pydantic import (
+    ConfigDict,
     GetJsonSchemaHandler,
     RootModel,
+    ValidationError,
     field_validator,
     model_serializer,
 )
@@ -12,9 +14,9 @@ from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import core_schema
 from semver import Version
 
-from sereto.exceptions import SeretoTypeError
+from sereto.exceptions import SeretoTypeError, SeretoValueError
 
-__all__ = ["SeretoVersion", "ProjectVersion"]
+__all__ = ["SeretoVersion", "ProjectVersion", "validate_version"]
 
 
 class _VersionPydanticAnnotation:
@@ -57,6 +59,8 @@ VersionPydanticAnnotation = Annotated[Version, _VersionPydanticAnnotation]
 
 @total_ordering
 class SeretoVersion(RootModel[VersionPydanticAnnotation]):
+    model_config = ConfigDict(revalidate_instances="always")
+
     root: VersionPydanticAnnotation
 
     @field_validator("root", mode="after")
@@ -163,6 +167,8 @@ VersionVPrefixPydanticAnnotation = Annotated[Version, _VersionVPrefixPydanticAnn
 
 @total_ordering
 class ProjectVersion(RootModel[VersionVPrefixPydanticAnnotation]):
+    model_config = ConfigDict(revalidate_instances="always")
+
     root: VersionVPrefixPydanticAnnotation
 
     @field_validator("root", mode="after")
@@ -213,3 +219,16 @@ class ProjectVersion(RootModel[VersionVPrefixPydanticAnnotation]):
     @property
     def path_suffix(self) -> str:
         return f"_{self.__str__()}" if self.root.major != 1 or self.root.minor != 0 else ""
+
+
+def validate_version(value: object, expected_type: type[SeretoVersion | ProjectVersion]) -> None:
+    """Validate a runtime value without coercing it or its root."""
+    # A model built without validation can have a missing or incorrectly typed root.
+    if not isinstance(value, expected_type) or not isinstance(getattr(value, "root", None), Version):
+        raise SeretoValueError(
+            f"invalid {expected_type.__name__}: expected a version model with a semantic-version root"
+        )
+    try:
+        expected_type.model_validate(value)
+    except ValidationError as exc:
+        raise SeretoValueError(f"invalid {expected_type.__name__}\n\n{exc}") from exc
