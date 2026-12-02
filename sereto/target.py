@@ -103,6 +103,11 @@ class Target:
         """
         return target_directory_name(self.data.id, self.version)
 
+    @property
+    def uname(self) -> str:
+        """Deprecated alias for `directory_name`."""
+        return self.directory_name
+
     @validate_call
     def filter_locators(self, type: str | Iterable[str]) -> list[LocatorModel]:
         """Filter locators by type.

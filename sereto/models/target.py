@@ -25,8 +25,12 @@ from sereto.settings import load_settings_function
 TARGET_ID_PATTERN = r"[A-Za-z0-9_][A-Za-z0-9_.-]*"
 
 
+def _target_base_name(target_id: str) -> str:
+    return f"target_{target_id}"
+
+
 def target_directory_name(target_id: str, version: ProjectVersion) -> str:
-    return f"target_{target_id}{version.path_suffix}"
+    return f"{_target_base_name(target_id)}{version.path_suffix}"
 
 
 class TargetModel(SeretoBaseModel, extra="allow"):
@@ -46,6 +50,11 @@ class TargetModel(SeretoBaseModel, extra="allow"):
     name: str
     locators: list[LocatorModel] = Field(default_factory=list)
     documents: list[DocumentModel] = Field(default_factory=list)
+
+    @property
+    def uname(self) -> str:
+        """Deprecated target basename without a version suffix, derived from the stable ID."""
+        return _target_base_name(self.id)
 
     @field_validator("id", mode="before")
     @classmethod
