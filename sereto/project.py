@@ -96,53 +96,6 @@ class Project:
         config.save()
         self._config = config
 
-    def _load_config(self) -> Config:
-        return Config.load_from(
-            self.path / "config.json",
-            templates=self.settings.templates_path,
-            risk_due_dates=self.settings.risk_due_dates,
-        )
-
-    def reload(self) -> None:
-        """Re-read the project configuration (incl. targets and findings) from disk.
-
-        The configuration is cached on first access, so long-running consumers (e.g. the TUI) must call this to pick
-        up changes made to the project files in the meantime. The new configuration is loaded completely before it
-        replaces the cached one, so concurrent readers never observe a missing or partially loaded configuration.
-
-        Raises:
-            Exception: If loading fails. The previously cached configuration is kept intact.
-        """
-        self._config = self._load_config()
-
-    def replace_config(self, edited: str, current_config: ConfigModel | None = None) -> None:
-        """Validate and save edited JSON without loading the previous config."""
-        # Validate the edited JSON data
-        try:
-            model = ConfigModel.model_validate_json(edited, context={"project_path": self.path})
-        except ValidationError as exc:
-            raise SeretoValueError(f"invalid config\n\n{exc}") from exc
-        # Validate current config if available
-        if current_config is None and self.config_path.exists():
-            try:
-                current_config = ConfigModel.model_validate_json(
-                    self.config_path.read_bytes(), context={"project_path": self.path}
-                )
-            except ValidationError:
-                logger.warning("Replacing an invalid config; target ID changes cannot be checked.")
-        # Validate target IDs against each other
-        if current_config is not None:
-            validate_target_ids_unchanged(current_config, model, self.path)
-
-        config = Config.from_model(
-            model,
-            path=self.config_path,
-            templates=self.settings.templates_path,
-            risk_due_dates=self.settings.risk_due_dates,
-        )
-        config.save()
-        self._config = config
-
     @validate_call
     def ensure_dir(self, relative_path: str | Path) -> Path:
         """Ensure a directory inside the project exists, creating it if necessary.
