@@ -51,8 +51,11 @@ Directory for images and screenshots used in the report.
 ## `target_<target_id>[_<version>]`
 
 Directories for individual targets. The directory name combines the `target_`
-prefix, the target's `id`, and the project version. IDs can be supplied by the user or generated automatically. IDs are unique within each configuration version. Renaming a
-target does not change its ID or rename its directory. Retests preserve IDs
+prefix, the target's `id`, and the project version. IDs can be supplied by the user or generated automatically.
+IDs are unique within each configuration version, compared case-insensitively so
+that directories do not collide on case-insensitive filesystems. IDs cannot
+consist only of digits, because numeric target selectors refer to target indexes.
+Renaming a target does not change its ID or rename its directory. Retests preserve IDs
 and copy files into separate version-suffixed directories.
 
 The directory name is exposed as `target.directory_name` and is also used for
@@ -61,9 +64,11 @@ layouts remain in use after a display-name change.
 Use `target.data.id` for selection within a version and `target.data.name` for
 display labels.
 
-Templates that previously used `target.uname` for paths must
-use `target.directory_name` instead; the redundant `target.data.uname` alias
-is removed in favor of `target.data.id`.
+Templates that previously used `target.uname` for paths should
+use `target.directory_name` instead, and `target.data.uname` should be replaced
+with `target.data.id`. Both `uname` properties are kept only as temporary
+compatibility aliases and will be removed in a future release.
+
 Legacy directories keep their existing names. The portion between the target_ prefix and any version suffix becomes the target’s ID — for example, target_dast_portal_v2.0 yields ID dast_portal.
 
 ### `findings`

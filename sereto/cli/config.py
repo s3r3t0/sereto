@@ -43,7 +43,8 @@ def edit_config(
     """Edit the configuration file in default CLI editor.
 
     When `non_interactive` is True, the config is updated from `extra_json` without opening an editor.
-    Otherwise, the original text is opened in the default editor, even if it is invalid.
+    Otherwise, a valid config is normalized before opening the editor so migrated target IDs are preserved.
+    Invalid config text is opened unchanged so it can be repaired.
 
     Args:
         project: Project's representation.
@@ -100,10 +101,26 @@ def edit_config(
 
         current.update(json.dumps(candidate), templates=project.settings.templates_path)
     else:
-        edited = click.edit(text=config.read_bytes().decode("utf-8"), extension=".json")
+        original_text = config.read_bytes().decode("utf-8")
+        current_config = None
+        try:
+            # Adopt existing target dirs with legacy naming conventions before opening in the editor
+            current_config = ConfigModel.model_validate_json(original_text, context={"project_path": project.path})
+        except ValidationError:
+            editor_text = original_text
+        else:
+            raw_version_configs = json.loads(original_text)["version_configs"].values()
+            missing_target_ids = any(
+                "id" not in target
+                for version_config in raw_version_configs
+                for target in version_config.get("targets", [])
+            )
+            editor_text = current_config.model_dump_json(indent=2) if missing_target_ids else original_text
+
+        edited = click.edit(text=editor_text, extension=".json")
         if edited is not None:
             # Changes have been made in the editor, try replace the config with the edited
-            project.replace_config(edited)
+            project.replace_config(edited, current_config=current_config)
 
 
 @validate_call

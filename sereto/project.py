@@ -11,7 +11,7 @@ from sereto.config import Config, VersionConfig
 from sereto.enums import Risk, TargetExposure
 from sereto.exceptions import SeretoPathError, SeretoValueError
 from sereto.logging import logger
-from sereto.models.config import ConfigModel
+from sereto.models.config import ConfigModel, validate_target_ids_unchanged
 from sereto.models.person import Person
 from sereto.models.settings import Settings
 from sereto.models.version import ProjectVersion, SeretoVersion
@@ -68,12 +68,24 @@ class Project:
         """
         self._config = self._load_config()
 
-    def replace_config(self, edited: str) -> None:
+    def replace_config(self, edited: str, current_config: ConfigModel | None = None) -> None:
         """Validate and save edited JSON without loading the previous config."""
+        # Validate the edited JSON data
         try:
             model = ConfigModel.model_validate_json(edited, context={"project_path": self.path})
         except ValidationError as exc:
             raise SeretoValueError(f"invalid config\n\n{exc}") from exc
+        # Validate current config if available
+        if current_config is None and self.config_path.exists():
+            try:
+                current_config = ConfigModel.model_validate_json(
+                    self.config_path.read_bytes(), context={"project_path": self.path}
+                )
+            except ValidationError:
+                logger.warning("Replacing an invalid config; target ID changes cannot be checked.")
+        # Validate target IDs against each other
+        if current_config is not None:
+            validate_target_ids_unchanged(current_config, model)
 
         config = Config.from_model(
             model,

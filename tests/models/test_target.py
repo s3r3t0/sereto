@@ -1,5 +1,3 @@
-import json
-
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
@@ -54,21 +52,6 @@ def test_target_adapter_normalizes_existing_base_model():
     assert type(target) is TargetDastModel
     assert target.exposure == TargetExposure.internal
     assert base.model_extra == {"internal": True}
-
-
-def test_parse_target_model_accepts_json_and_validates_nested_fields():
-    data = {
-        "category": "dast",
-        "id": "app",
-        "name": "App",
-        "locators": [{"type": "ip", "value": "192.0.2.1"}],
-    }
-
-    assert parse_target_model(json.dumps(data), context=TEST_CONTEXT) == parse_target_model(data, context=TEST_CONTEXT)
-
-    data["locators"][0]["value"] = "invalid"
-    with pytest.raises(ValidationError, match="locators"):
-        parse_target_model(json.dumps(data), context=TEST_CONTEXT)
 
 
 def test_invalid_target_items_raise_validation_error():

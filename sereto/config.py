@@ -12,7 +12,7 @@ from pydantic_core import PydanticSerializationError
 
 from sereto.enums import Risk, TargetExposure
 from sereto.exceptions import SeretoConflictError, SeretoPathError, SeretoValueError
-from sereto.models.config import ConfigModel, VersionConfigModel
+from sereto.models.config import ConfigModel, VersionConfigModel, validate_target_ids_unchanged
 from sereto.models.date import Date, DateRange, DateType, SeretoDate
 from sereto.models.person import Person, PersonType
 from sereto.models.target import TargetModel, parse_target_model, target_directory_name
@@ -664,10 +664,7 @@ class Config:
         except (ValidationError, PydanticSerializationError) as exc:
             raise SeretoValueError(f"invalid config\n\n{exc}") from exc
 
-        for version in self.version_configs.keys() & model.version_configs.keys():
-            existing_ids = {target.data.id for target in self.version_configs[version].targets}
-            if any(target.id not in existing_ids for target in model.version_configs[version].targets):
-                raise SeretoValueError("Target IDs cannot be changed.")
+        validate_target_ids_unchanged(self.to_model(), model)
 
         updated = self.from_model(model, self.path, templates, self.risk_due_dates, disk_content=self._disk_content)
         updated.save()

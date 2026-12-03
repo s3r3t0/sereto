@@ -46,11 +46,12 @@ class VersionConfigModel(SeretoBaseModel):
 
     @model_validator(mode="after")
     def unique_target_ids(self) -> Self:
+        # Case-insensitive, because target directories may appear on a case-insensitive filesystem
         seen: set[str] = set()
         for target in self.targets:
-            if target.id in seen:
-                raise ValueError(f"duplicate target id: {target.id!r}")
-            seen.add(target.id)
+            if target.id.casefold() in seen:
+                raise ValueError(f"duplicate target id (case-insensitive): {target.id!r}")
+            seen.add(target.id.casefold())
         return self
 
 
@@ -111,9 +112,22 @@ class ConfigModel(SeretoBaseModel):
                             )
                         if not existing_id_directory:
                             target["id"] = legacy_id
-                            logger.info(
-                                "Adopting target directory '{}' with ID '{}' in {}", legacy_name, legacy_id, version
-                            )
+                            if isinstance(old_id, str) and old_id.strip() and old_id != legacy_id:
+                                logger.warning(
+                                    "Replacing ID '{}' of target '{}' in {} with '{}' to adopt directory '{}'",
+                                    old_id,
+                                    target["name"],
+                                    version,
+                                    legacy_id,
+                                    legacy_name,
+                                )
+                            else:
+                                logger.info(
+                                    "Adopting target directory '{}' with ID '{}' in {}",
+                                    legacy_name,
+                                    legacy_id,
+                                    version,
+                                )
                 targets.append(target)
             versions[version] = {**config, "targets": targets}
         return versions
@@ -159,3 +173,37 @@ class ConfigModel(SeretoBaseModel):
             raise SeretoPathError(f"permission denied for '{file}'") from None
         except ValidationError as e:
             raise SeretoValueError(f"invalid config\n\n{e}") from e
+
+
+def validate_target_ids_unchanged(current: ConfigModel, updated: ConfigModel) -> None:
+    """Reject an update that would assign different IDs to existing targets.
+
+    Every target in a version present in both configurations must keep an existing ID. A target
+    whose normalized category and name match an existing target must also keep that target's ID.
+    Swapping the IDs of two targets is therefore rejected, which also rejects swapping their names
+    in a single edit.
+
+    Raises:
+        SeretoValueError: If any target ID was changed or introduced.
+    """
+    for version in current.version_configs.keys() & updated.version_configs.keys():
+        current_targets = current.version_configs[version].targets
+        ids_by_name = {
+            lower_alphanum(f"{target.category} {target.name}"): target.id
+            for target in current_targets
+            if "id" in target.model_fields_set
+        }
+        existing_ids = {target.id for target in current_targets}
+        for target in updated.version_configs[version].targets:
+            if target.id not in existing_ids:
+                raise SeretoValueError(
+                    f"Target IDs cannot be changed: ID {target.id!r} of target {target.name!r} in {version} "
+                    "does not belong to any existing target. Add new targets with 'sereto config targets add' "
+                    "or the TUI."
+                )
+            previous_id = ids_by_name.get(lower_alphanum(f"{target.category} {target.name}"))
+            if previous_id is not None and target.id != previous_id:
+                raise SeretoValueError(
+                    f"Target IDs cannot be changed: target {target.name!r} in {version} has ID {target.id!r}, "
+                    f"expected {previous_id!r}. To swap target names, rename one target to a temporary name first."
+                )

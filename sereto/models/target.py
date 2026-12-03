@@ -29,6 +29,13 @@ def _target_base_name(target_id: str) -> str:
     return f"target_{target_id}"
 
 
+def generate_target_id() -> str:
+    """Generate a random target ID that cannot be confused with a numeric target index."""
+    while (target_id := token_hex(4)).isdigit():
+        pass
+    return target_id
+
+
 def target_directory_name(target_id: str, version: ProjectVersion) -> str:
     return f"{_target_base_name(target_id)}{version.path_suffix}"
 
@@ -38,13 +45,17 @@ class TargetModel(SeretoBaseModel, extra="allow"):
 
     Attributes:
         id: Stable filesystem identifier, generated as eight random hex characters when not provided.
+            It cannot consist only of digits, as numeric selectors refer to target indexes.
         category: The category of the target.
         name: The name of the target (e.g. DAST, SAST).
         locators: List of locators for the target, such as URLs or IP addresses, source code files, etc.
     """
 
     id: str = Field(
-        default_factory=lambda: token_hex(4), pattern=f"^{TARGET_ID_PATTERN}$", frozen=True, validate_default=True
+        default_factory=generate_target_id,
+        pattern=f"^{TARGET_ID_PATTERN}$",
+        frozen=True,
+        validate_default=True,
     )
     category: str
     name: str
@@ -60,7 +71,14 @@ class TargetModel(SeretoBaseModel, extra="allow"):
     @classmethod
     def generate_missing_id(cls, value: object) -> object:
         if value is None or (isinstance(value, str) and not value.strip()):
-            return token_hex(4)
+            return generate_target_id()
+        return value
+
+    @field_validator("id")
+    @classmethod
+    def id_not_numeric(cls, value: str) -> str:
+        if value.isdigit():
+            raise ValueError("target ID cannot consist only of digits; numeric selectors refer to target indexes")
         return value
 
     @field_validator("category")
