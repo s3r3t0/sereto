@@ -132,7 +132,7 @@ class Project:
                 logger.warning("Replacing an invalid config; target ID changes cannot be checked.")
         # Validate target IDs against each other
         if current_config is not None:
-            validate_target_ids_unchanged(current_config, model)
+            validate_target_ids_unchanged(current_config, model, self.path)
 
         config = Config.from_model(
             model,
