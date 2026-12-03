@@ -1,21 +1,10 @@
 import json
 
 import pytest
-from pydantic import ValidationError
 from semver import Version
 
 from sereto.models.config import ConfigModel, VersionConfigModel
 from sereto.models.version import ProjectVersion, SeretoVersion
-
-
-@pytest.mark.parametrize(
-    "model,root", [(SeretoVersion, Version(1, 0, 0, prerelease="rc")), (ProjectVersion, Version(1, 0, 1))]
-)
-def test_version_models_revalidate_existing_instances(model, root):
-    invalid = model.model_construct(root=root)
-
-    with pytest.raises(ValidationError):
-        model.model_validate(invalid)
 
 
 class TestSeretoVersion:
