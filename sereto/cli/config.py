@@ -43,7 +43,8 @@ def edit_config(
     """Edit the configuration file in default CLI editor.
 
     When `non_interactive` is True, the config is updated from `extra_json` without opening an editor.
-    Otherwise, the config file is opened in the default editor.
+    Otherwise, a valid config is normalized before opening the editor so migrated target IDs are preserved.
+    Invalid config text is opened unchanged so it can be repaired.
 
     Args:
         project: Project's representation.
@@ -55,7 +56,7 @@ def edit_config(
     config = project.config_path
 
     # If the config file does not exist, create it with default values
-    if not project.config_path.is_file():
+    if not config.is_file():
         Config(
             sereto_version=SeretoVersion.from_str(sereto_ver),
             version_configs={
@@ -67,10 +68,11 @@ def edit_config(
                     risk_due_dates=project.settings.risk_due_dates,
                 ),
             },
-            path=project.config_path,
+            path=config,
             risk_due_dates=project.settings.risk_due_dates,
         ).save()
 
+    current = project.config
     if non_interactive:
         if extra_json is None:
             raise SeretoValueError("'--extra' is required in non-interactive mode.")
@@ -82,23 +84,44 @@ def edit_config(
         if not isinstance(extra, dict):
             raise SeretoValueError("Value of '--extra' must be a JSON object")
 
-        version_config = project.config.last_config
+        # Apply changes from extra JSON to the candidate configuration for validation before actual editing
+        current = project.config
+        candidate = current.to_model().model_dump(mode="json")
+        version_config = candidate["version_configs"][str(current.last_version)]
         skip_fields = {"version_configs", "targets", "dates", "people"}
 
         for key, value in extra.items():
             if key in skip_fields:
                 continue
             elif key in VersionConfigModel.model_fields:
-                setattr(version_config, key, value)
+                version_config[key] = value
             elif key in ConfigModel.model_fields:
-                setattr(project.config, key, value)
+                candidate[key] = value
             else:
                 raise SeretoValueError(f"Unknown config field: '{key}'")
 
-        project.config.save()
+        current.update(json.dumps(candidate), templates=project.settings.templates_path)
     else:
-        # Interactive: open the config file in the default editor
-        click.edit(filename=str(config))
+        original_text = config.read_bytes().decode("utf-8")
+        current_config = None
+        try:
+            # Adopt existing target dirs with legacy naming conventions before opening in the editor
+            current_config = ConfigModel.model_validate_json(original_text, context={"project_path": project.path})
+        except ValidationError:
+            editor_text = original_text
+        else:
+            raw_version_configs = json.loads(original_text)["version_configs"].values()
+            missing_target_ids = any(
+                "id" not in target
+                for version_config in raw_version_configs
+                for target in version_config.get("targets", [])
+            )
+            editor_text = current_config.model_dump_json(indent=2) if missing_target_ids else original_text
+
+        edited = click.edit(text=editor_text, extension=".json")
+        if edited is not None:
+            # Changes have been made in the editor, try replace the config with the edited
+            project.replace_config(edited, current_config=current_config)
 
 
 @validate_call
@@ -408,12 +431,14 @@ def add_target(
     new_target_model = _build_target_from_options(
         category=category, target_name=target_name, categories=categories, extra_json=extra_json
     )
+    version_config = config.at_version(version)
+    version_config.validate_new_target(new_target_model)
 
     # Create the target instance, including on the filesystem
     new_target = Target.new(data=new_target_model, project_path=project_path, templates=templates, version=version)
 
     # Add the target to the configuration
-    config.at_version(version).add_target(new_target)
+    version_config.add_target(new_target)
 
     # Write the configuration
     config.save()

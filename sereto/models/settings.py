@@ -24,7 +24,7 @@ from sereto.exceptions import SeretoCalledProcessError, SeretoPathError, SeretoV
 from sereto.logging import logger
 from sereto.models.base import SeretoBaseModel, SeretoBaseSettings
 from sereto.models.person import Person
-from sereto.sereto_types import TypeCategories
+from sereto.sereto_types import TypeCategories, TypeRiskDueDates
 from sereto.utils import replace_strings
 
 
@@ -412,7 +412,7 @@ class Settings(SeretoBaseSettings):
     default_people: list[Person] = Field(default_factory=list)
     render: Render = Field(default=DEFAULT_RENDER_CONFIG)
     categories: TypeCategories = Field(default=DEFAULT_CATEGORIES)
-    risk_due_dates: dict[TargetExposure, dict[Risk, timedelta]] = Field(
+    risk_due_dates: TypeRiskDueDates = Field(
         default_factory=lambda: {
             TargetExposure.internal: {
                 Risk.critical: timedelta(days=10),
