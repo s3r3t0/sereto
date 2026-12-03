@@ -84,18 +84,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bump yarl from 1.22.0 to 1.25.1
 - Update GitHub Actions versions.
 
-### Fixed
-
-- Use stable target IDs so renaming targets preserves finding paths, customized layouts, and existing filesystem links. Retests preserve IDs while using separate version-suffixed directories (just like before). Directory naming retains the target_ prefix and existing version suffix convention (no suffix for v1.0). Legacy directories remain unchanged; their name-derived component becomes the target ID.
-
-## [0.10.0] - 2026-11-20
-
-### Added
-
-- Add Python 3.15 support, including local Tox and CI test coverage and a CI check of locked dependencies without C/C++ compilers. The minimum supported version remains Python 3.12.
-- Extend the TUI target form beyond category and name with target IDs, locators, documents, extra fields, DAST network and authentication settings, SAST source-code metadata, and Android/iOS package and integrity metadata.
-- Add an optional `binding` attribute to `TuiPlugin` for opening plugin screens from the project browser with a keyboard shortcut shown in the footer.
-
 ## [0.9.0] - 2026-10-13
 
 ### Added
