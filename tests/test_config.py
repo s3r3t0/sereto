@@ -5,7 +5,7 @@ import pytest
 from sereto.config import VersionConfig
 from sereto.enums import TargetExposure
 from sereto.exceptions import SeretoValueError
-from sereto.models.config import ConfigModel
+from sereto.models.config import ConfigModel, validate_target_ids_unchanged
 from sereto.models.date import Date, DateRange, DateType, SeretoDate
 from sereto.models.person import PersonType
 from sereto.models.target import TargetDastModel, TargetMobileModel, TargetModel, TargetSastModel
@@ -1828,3 +1828,147 @@ def test_sow_name_sequential_minor_versions():
 
 
 # ------------------- end VersionConfig.sow_name property tests -------------------
+
+
+# ------------------- validate_target_ids_unchanged tests -------------------
+
+
+def _ids_config(*targets: dict) -> ConfigModel:
+    return ConfigModel.model_validate(
+        {
+            "sereto_version": "1.0.0",
+            "version_configs": {
+                "v1.0": {
+                    "id": "PRJ",
+                    "name": "Project",
+                    "version_description": "Initial",
+                    "targets": list(targets),
+                    "dates": [],
+                    "people": [],
+                }
+            },
+        },
+        context=TARGET_TEST_CONTEXT,
+    )
+
+
+def _target(id: str | None, name: str, category: str = "sast") -> dict:
+    data = {"category": category, "name": name}
+    if id is not None:
+        data["id"] = id
+    return data
+
+
+@pytest.fixture
+def ids_project(tmp_path):
+    for directory in ("target_aaa", "target_bbb"):
+        (tmp_path / directory).mkdir()
+    return tmp_path
+
+
+def test_target_ids_unchanged_accepts_unchanged_ids_and_renames(ids_project):
+    current = _ids_config(_target("aaa", "one"), _target("bbb", "two"))
+    updated = _ids_config(_target("aaa", "renamed"), _target("bbb", "two"))
+
+    validate_target_ids_unchanged(current, updated, ids_project)
+
+
+def test_target_ids_unchanged_rejects_new_id_without_directory(ids_project):
+    current = _ids_config(_target("aaa", "one"))
+    updated = _ids_config(_target("ccc", "other"))
+
+    with pytest.raises(SeretoValueError, match="does not belong to any existing target"):
+        validate_target_ids_unchanged(current, updated, ids_project)
+
+
+def test_target_ids_unchanged_rejects_replacing_protected_id(ids_project):
+    (ids_project / "target_ccc").mkdir()
+    current = _ids_config(_target("aaa", "one"))
+    updated = _ids_config(_target("ccc", "one"))
+
+    with pytest.raises(SeretoValueError, match="expected 'aaa'"):
+        validate_target_ids_unchanged(current, updated, ids_project)
+
+
+def test_target_ids_unchanged_rejects_swapped_names(ids_project):
+    current = _ids_config(_target("aaa", "one"), _target("bbb", "two"))
+    updated = _ids_config(_target("aaa", "two"), _target("bbb", "one"))
+
+    with pytest.raises(SeretoValueError, match="rename one target to a temporary name first"):
+        validate_target_ids_unchanged(current, updated, ids_project)
+
+
+def test_target_ids_unchanged_allows_reusing_name_of_removed_target(ids_project):
+    current = _ids_config(_target("aaa", "one"), _target("bbb", "two"))
+    updated = _ids_config(_target("bbb", "one"))
+
+    validate_target_ids_unchanged(current, updated, ids_project)
+
+
+def test_target_ids_unchanged_rejects_letter_case_change(ids_project):
+    current = _ids_config(_target("aaa", "one"))
+    updated = _ids_config(_target("AAA", "renamed"))
+
+    with pytest.raises(SeretoValueError, match="differs only in letter case"):
+        validate_target_ids_unchanged(current, updated, ids_project)
+
+
+@pytest.mark.parametrize("current_id", [None, "missing"])
+def test_target_ids_unchanged_allows_repairing_id_without_directory(ids_project, current_id):
+    (ids_project / "target_sast_old").mkdir()
+    current = _ids_config(_target(current_id, "new"))
+    updated = _ids_config(_target("sast_old", "new"))
+
+    validate_target_ids_unchanged(current, updated, ids_project)
+
+
+def test_target_ids_unchanged_keeps_unprotected_id(ids_project):
+    current = _ids_config(_target("missing", "one"))
+    updated = _ids_config(_target("missing", "one"))
+
+    validate_target_ids_unchanged(current, updated, ids_project)
+
+
+# ------------------- end validate_target_ids_unchanged tests -------------------
+
+
+# ------------------- VersionConfig.select_target tests -------------------
+
+
+class _ST_DataStub:
+    __slots__ = ("id", "category", "name")
+
+    def __init__(self, id: str, category: str, name: str):
+        self.id = id
+        self.category = category
+        self.name = name
+
+
+class _ST_TargetStub:
+    __slots__ = ("data",)
+
+    def __init__(self, id: str, category: str, name: str):
+        self.data = _ST_DataStub(id, category, name)
+
+
+def _make_vc_with_id_targets(spec: list[tuple[str, str, str]]) -> VersionConfig:
+    vc = _make_vc_with_targets([])
+    vc.targets = [_ST_TargetStub(id, cat, nm) for id, cat, nm in spec]
+    return vc
+
+
+@pytest.mark.parametrize("selector", ["web", "WEB", "Web"])
+def test_select_target_by_id_is_case_insensitive(selector):
+    vc = _make_vc_with_id_targets([("Web", "dast", "Portal"), ("api", "dast", "API")])
+
+    assert vc.select_target(categories=TARGET_TEST_CONTEXT["categories"], selector=selector).data.id == "Web"
+
+
+def test_select_target_unknown_id_raises():
+    vc = _make_vc_with_id_targets([("web", "dast", "Portal"), ("api", "dast", "API")])
+
+    with pytest.raises(SeretoValueError, match="no target matching selector"):
+        vc.select_target(categories=TARGET_TEST_CONTEXT["categories"], selector="other")
+
+
+# ------------------- end VersionConfig.select_target tests -------------------

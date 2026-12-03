@@ -175,35 +175,65 @@ class ConfigModel(SeretoBaseModel):
             raise SeretoValueError(f"invalid config\n\n{e}") from e
 
 
-def validate_target_ids_unchanged(current: ConfigModel, updated: ConfigModel) -> None:
-    """Reject an update that would assign different IDs to existing targets.
+def _target_name_key(target: AnyTargetModel) -> str:
+    return lower_alphanum(f"{target.category} {target.name}")
 
-    Every target in a version present in both configurations must keep an existing ID. A target
-    whose normalized category and name match an existing target must also keep that target's ID.
-    Swapping the IDs of two targets is therefore rejected, which also rejects swapping their names
-    in a single edit.
+
+def validate_target_ids_unchanged(current: ConfigModel, updated: ConfigModel, project_path: Path) -> None:
+    """Reject an update that would change the ID of an existing target.
+
+    In each version present in both configurations, an ID of a current target is protected when its
+    target directory exists in `project_path`. Other current IDs, such as IDs generated while loading
+    a config that no longer matches the filesystem, are not protected, so such a config can be repaired.
+
+    Each target in the updated configuration must:
+
+    - keep its protected ID unchanged, including letter case, or
+    - keep an unprotected current ID (the missing directory is reported when the config is loaded), or
+    - use a new ID whose target directory already exists, adopting that directory.
+
+    A target whose normalized category and name match a target with a protected ID must keep that ID
+    while that target is still present, so swapping the IDs (or names) of two targets in one edit is
+    rejected. A protected target that is removed releases its name for another target.
 
     Raises:
-        SeretoValueError: If any target ID was changed or introduced.
+        SeretoValueError: If any target ID was changed or introduced without an existing directory.
     """
     for version in current.version_configs.keys() & updated.version_configs.keys():
         current_targets = current.version_configs[version].targets
-        ids_by_name = {
-            lower_alphanum(f"{target.category} {target.name}"): target.id
-            for target in current_targets
-            if "id" in target.model_fields_set
-        }
-        existing_ids = {target.id for target in current_targets}
-        for target in updated.version_configs[version].targets:
-            if target.id not in existing_ids:
+        current_ids = {target.id for target in current_targets}
+        protected = [
+            target for target in current_targets if (project_path / target_directory_name(target.id, version)).is_dir()
+        ]
+        protected_ids = {target.id for target in protected}
+        protected_by_casefold = {target_id.casefold(): target_id for target_id in protected_ids}
+        ids_by_name = {_target_name_key(target): target.id for target in protected}
+        updated_targets = updated.version_configs[version].targets
+        updated_ids = {target.id for target in updated_targets}
+
+        for target in updated_targets:
+            existing_id = protected_by_casefold.get(target.id.casefold())
+            if existing_id is not None and existing_id != target.id:
                 raise SeretoValueError(
                     f"Target IDs cannot be changed: ID {target.id!r} of target {target.name!r} in {version} "
-                    "does not belong to any existing target. Add new targets with 'sereto config targets add' "
-                    "or the TUI."
+                    f"differs only in letter case from existing ID {existing_id!r}."
                 )
-            previous_id = ids_by_name.get(lower_alphanum(f"{target.category} {target.name}"))
-            if previous_id is not None and target.id != previous_id:
+            previous_id = ids_by_name.get(_target_name_key(target))
+            # The previous owner of the name is still present (swap), or a protected ID was replaced.
+            if (
+                previous_id is not None
+                and previous_id != target.id
+                and (previous_id in updated_ids or target.id not in protected_ids)
+            ):
                 raise SeretoValueError(
                     f"Target IDs cannot be changed: target {target.name!r} in {version} has ID {target.id!r}, "
                     f"expected {previous_id!r}. To swap target names, rename one target to a temporary name first."
+                )
+            if target.id in current_ids:
+                continue
+            if not (project_path / target_directory_name(target.id, version)).is_dir():
+                raise SeretoValueError(
+                    f"Target IDs cannot be changed: ID {target.id!r} of target {target.name!r} in {version} "
+                    "does not belong to any existing target or directory. Add new targets with "
+                    "'sereto config targets add' or the TUI."
                 )

@@ -3,7 +3,6 @@ from functools import total_ordering
 from typing import Annotated, Any, Self
 
 from pydantic import (
-    ConfigDict,
     GetJsonSchemaHandler,
     RootModel,
     ValidationError,
@@ -59,8 +58,6 @@ VersionPydanticAnnotation = Annotated[Version, _VersionPydanticAnnotation]
 
 @total_ordering
 class SeretoVersion(RootModel[VersionPydanticAnnotation]):
-    model_config = ConfigDict(revalidate_instances="always")
-
     root: VersionPydanticAnnotation
 
     @field_validator("root", mode="after")
@@ -167,8 +164,6 @@ VersionVPrefixPydanticAnnotation = Annotated[Version, _VersionVPrefixPydanticAnn
 
 @total_ordering
 class ProjectVersion(RootModel[VersionVPrefixPydanticAnnotation]):
-    model_config = ConfigDict(revalidate_instances="always")
-
     root: VersionVPrefixPydanticAnnotation
 
     @field_validator("root", mode="after")
@@ -229,6 +224,6 @@ def validate_version(value: object, expected_type: type[SeretoVersion | ProjectV
             f"invalid {expected_type.__name__}: expected a version model with a semantic-version root"
         )
     try:
-        expected_type.model_validate(value)
+        expected_type.model_validate(value.root)
     except ValidationError as exc:
         raise SeretoValueError(f"invalid {expected_type.__name__}\n\n{exc}") from exc

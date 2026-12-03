@@ -56,7 +56,7 @@ def edit_config(
     config = project.config_path
 
     # If the config file does not exist, create it with default values
-    if not config.exists():
+    if not config.is_file():
         Config(
             sereto_version=SeretoVersion.from_str(sereto_ver),
             version_configs={
@@ -73,7 +73,6 @@ def edit_config(
         ).save()
 
     if non_interactive:
-        current = project.config
         if extra_json is None:
             raise SeretoValueError("'--extra' is required in non-interactive mode.")
         try:
@@ -85,6 +84,7 @@ def edit_config(
             raise SeretoValueError("Value of '--extra' must be a JSON object")
 
         # Apply changes from extra JSON to the candidate configuration for validation before actual editing
+        current = project.config
         candidate = current.to_model().model_dump(mode="json")
         version_config = candidate["version_configs"][str(current.last_version)]
         skip_fields = {"version_configs", "targets", "dates", "people"}

@@ -194,9 +194,9 @@ class VersionConfig:
                 )
             return self.targets[0]
 
-        # by id
+        # by id (case-insensitive, matching the uniqueness rule for IDs)
         if isinstance(selector, str):
-            matching = [t for t in self.targets if t.data.id == selector]
+            matching = [t for t in self.targets if t.data.id.casefold() == selector.casefold()]
             match len(matching):
                 case 0:
                     pass
@@ -664,7 +664,7 @@ class Config:
         except (ValidationError, PydanticSerializationError) as exc:
             raise SeretoValueError(f"invalid config\n\n{exc}") from exc
 
-        validate_target_ids_unchanged(self.to_model(), model)
+        validate_target_ids_unchanged(self.to_model(), model, self.path.parent)
 
         updated = self.from_model(model, self.path, templates, self.risk_due_dates, disk_content=self._disk_content)
         updated.save()
