@@ -1,7 +1,9 @@
+"""Finding template search, preview, and sub-finding creation."""
+
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import frontmatter
 from jinja2 import Environment
@@ -16,16 +18,7 @@ from textual.containers import Container, Horizontal, ScrollableContainer, Verti
 from textual.screen import ModalScreen
 from textual.types import NoSelection
 from textual.widget import Widget
-from textual.widgets import (
-    Button,
-    Input,
-    OptionList,
-    Rule,
-    Select,
-    SelectionList,
-    Static,
-    Switch,
-)
+from textual.widgets import Button, Footer, Header, Input, OptionList, Rule, Select, SelectionList, Static, Switch
 from textual.widgets.option_list import Option
 from tomlkit.exceptions import TOMLKitError
 
@@ -34,6 +27,8 @@ from sereto.exceptions import SeretoException, SeretoValueError
 from sereto.extract import extract_text_from_jinja
 from sereto.models.finding import FindingTemplateFrontmatterModel, VarsMetadataModel
 from sereto.target import Target
+from sereto.tui.app import PoppableScreen
+from sereto.tui.plugins import ScreenFactory, TuiPlugin
 from sereto.tui.search import (
     FINDING_SEARCH_FIELDS,
     FuzzyMatcher,
@@ -55,10 +50,6 @@ from sereto.utils import lower_alphanum
 if TYPE_CHECKING:
     from sereto.tui.app import SeretoUnifiedApp
 
-_NEW_GROUP_SENTINEL = "__new_group__"
-_GROUP_HINT_SENTINEL = "__group_hint__"
-_SYNC_ICON = "\u27f3"  # ⟳ clockwise gapped circle arrow
-
 
 @dataclass
 class FindingMetadata:
@@ -70,6 +61,30 @@ class FindingMetadata:
     keywords: list[str]
     group_hint: str | None
     text: dict[str, str]
+
+
+def load_finding_metadata(path: Path, category: str) -> FindingMetadata:
+    metadata, content = frontmatter.parse(path.read_text(encoding="utf-8"))
+    # Parse the template into an AST without rendering it.
+    env = Environment()  # noqa: S701
+    ast = env.parse(content)
+    extracted_text = extract_text_from_jinja(ast)
+
+    try:
+        data = FindingTemplateFrontmatterModel.model_validate(metadata)
+    except ValidationError as ex:
+        raise SeretoValueError(f"invalid template metadata in '{path}'") from ex
+
+    return FindingMetadata(
+        path=path,
+        category=category,
+        name=data.name,
+        risk=data.risk,
+        variables=data.variables,
+        keywords=data.keywords,
+        group_hint=data.group_hint,
+        text=extracted_text,
+    )
 
 
 class FindingPreviewScreen(ModalScreen[None]):
@@ -116,6 +131,11 @@ class FindingPreviewScreen(ModalScreen[None]):
         app = cast("SeretoUnifiedApp", self.app)
         self.dismiss()
         _open_sub_finding_form(app, self._finding)
+
+
+_NEW_GROUP_SENTINEL = "__new_group__"
+_GROUP_HINT_SENTINEL = "__group_hint__"
+_SYNC_ICON = "\u27f3"  # ⟳ clockwise gapped circle arrow
 
 
 class AddSubFindingScreen(ModalScreen[None]):
@@ -515,6 +535,44 @@ def _open_sub_finding_form(app: "SeretoUnifiedApp", finding: FindingMetadata) ->
     app.push_screen(dialog)
 
 
+class FindingsAddPlugin(TuiPlugin):
+    label = "Add finding"
+    id = "findings_add"
+    binding = "a"
+
+    screen: ClassVar[ScreenFactory] = staticmethod(lambda app: FindingSearchScreen())
+
+
+class FindingSearchScreen(PoppableScreen):
+    """Full-screen wrapper around :class:`SearchWidget` for the unified TUI.
+
+    Pushed on top of :class:`~sereto.tui.project.ProjectBrowserScreen` when the user wants to add a
+    new finding to the currently selected project.
+    """
+
+    def compose(self) -> ComposeResult:
+        search = SearchWidget()
+        search.id = "search"
+        yield Header()
+        yield search
+        yield Footer()
+
+    def on_mount(self) -> None:
+        app = cast("SeretoUnifiedApp", self.app)
+        all_targets = [t for v in app.project.config.versions for t in app.project.config.at_version(v).targets]
+        if not all_targets:
+            self.notify(
+                "No targets found in this project. Add them via 'Config' button.", severity="warning", timeout=3
+            )
+            app.pop_screen()
+            return
+        self.query_one(SearchWidget).input_field.focus()
+
+    def action_focus_search(self) -> None:
+        """Re-focus the search input after a sub-finding has been saved."""
+        self.query_one(SearchWidget).input_field.focus()
+
+
 class SearchWidget(Widget):
     BINDINGS = [
         Binding("ctrl+s", "add_sub_finding", "Add sub-finding"),
@@ -538,35 +596,12 @@ class SearchWidget(Widget):
         for category in app.categories:
             findings_path = app.project.settings.templates_path / "categories" / category.lower() / "findings"
             for finding in findings_path.glob("*.md.j2"):
-                file_text = finding.read_text(encoding="utf-8")
-                metadata, content = frontmatter.parse(file_text)
-                # Extract clean text from the template file
-                # Only parses the template into an AST; nothing is rendered
-                env = Environment()  # noqa: S701
-                ast = env.parse(content)
-                extracted_text = extract_text_from_jinja(ast)
-
-                try:
-                    data = FindingTemplateFrontmatterModel.model_validate(metadata)
-                except ValidationError as ex:
-                    raise SeretoValueError(f"invalid template metadata in '{finding}'") from ex
-
-                self.findings.append(
-                    FindingMetadata(
-                        path=finding,
-                        category=category,
-                        name=data.name,
-                        risk=data.risk,
-                        variables=data.variables,
-                        keywords=data.keywords,
-                        group_hint=data.group_hint,
-                        text=extracted_text,
-                    )
-                )
+                metadata = load_finding_metadata(finding, category)
+                self.findings.append(metadata)
                 self.documents.append(
                     SearchDocument(
-                        payload=self.findings[-1],
-                        fields=self._build_document_fields(self.findings[-1]),
+                        payload=metadata,
+                        fields=self._build_document_fields(metadata),
                     )
                 )
 
