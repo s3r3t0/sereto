@@ -52,10 +52,11 @@ from textual.widgets import (
     TabPane,
     TextArea,
 )
+from tomlkit.exceptions import TOMLKitError
 
-from sereto.config import VersionConfig
+from sereto.config import Config, VersionConfig
 from sereto.enums import Environment, Risk, TargetExposure
-from sereto.exceptions import SeretoPathError, SeretoValueError
+from sereto.exceptions import SeretoConflictError, SeretoException, SeretoPathError, SeretoValueError
 from sereto.models.config import ConfigModel
 from sereto.models.date import TYPES_WITH_ALLOWED_RANGE, Date, DateRange, DateType, SeretoDate
 from sereto.models.locator import get_locator_types
@@ -174,28 +175,69 @@ class RecordDetailScreen(ModalScreen[None]):
         self.dismiss(None)
 
 
-@dataclass(frozen=True)
-class _TargetFormData:
-    model: TargetModel
+type _ConfigFormData = TargetModel | Date | Person
+type _SaveOutcome = Literal["added", "updated"]
 
 
-@dataclass(frozen=True)
-class _DateFormData:
-    type: DateType
-    start: str
-    end: str
+def _save_date(config: Config, version_config: VersionConfig, date: Date, edit_index: int | None) -> _SaveOutcome:
+    """Persist a validated date; edit_index is the existing record's 1-based position."""
+    if edit_index is None:
+        version_config.add_date(date)
+    else:
+        version_config.dates[edit_index - 1] = date
+    config.save()
+    return "added" if edit_index is None else "updated"
 
 
-@dataclass(frozen=True)
-class _PersonFormData:
-    type: PersonType
-    name: str
-    business_unit: str
-    email: str
-    role: str
+def _save_person(
+    config: Config, version_config: VersionConfig, person: Person, edit_index: int | None
+) -> _SaveOutcome:
+    if edit_index is None:
+        version_config.add_person(person)
+    else:
+        version_config.people[edit_index - 1] = person
+    config.save()
+    return "added" if edit_index is None else "updated"
 
 
-type _ConfigFormData = _TargetFormData | _DateFormData | _PersonFormData
+class _TargetRenameConflict(SeretoConflictError):
+    """The target cannot be renamed to an existing name or directory."""
+
+
+_TARGET_SAVE_ERRORS = (OSError, SeretoException, ValueError, TOMLKitError)
+
+
+def _save_target(project: Project, vc: VersionConfig, model: TargetModel, edit_index: int | None) -> _SaveOutcome:
+    templates = project.settings.templates_path
+    if edit_index is None:
+        vc.add_target(Target.new(data=model, project_path=project.path, templates=templates, version=vc.version))
+        project.config.save()
+        return "added"
+
+    index = edit_index - 1
+    target = vc.targets[index]
+    old_path = target.path
+    new_path = old_path.parent / (model.uname + target.version.path_suffix)
+    renamed = new_path != old_path
+    if renamed:
+        if any(other.data.uname == model.uname for i, other in enumerate(vc.targets) if i != index):
+            raise _TargetRenameConflict(f"A target named {model.name!r} already exists in this category.")
+        if new_path.exists():
+            raise _TargetRenameConflict(f"Target directory already exists: {new_path}")
+        old_path.rename(new_path)
+
+    try:
+        vc.targets[index] = Target.load(data=model, path=new_path, version=target.version, templates=templates)
+        project.config.save()
+    except _TARGET_SAVE_ERRORS as exc:
+        vc.targets[index] = target
+        if renamed:
+            try:
+                new_path.rename(old_path)
+            except OSError as rollback_exc:
+                raise SeretoPathError(f"{exc}\nFailed to restore target directory: {rollback_exc}") from rollback_exc
+        raise
+    return "updated"
 
 
 type _TargetFieldKind = Literal["input", "switch", "optional_bool", "select", "json", "presence_switch"]
@@ -458,10 +500,10 @@ class ConfigRecordFormScreen(ModalScreen[_ConfigFormData | None]):
         with Vertical(id="config-record-dialog"):
             with ScrollableContainer(id="config-record-fields"):
                 if self._kind == "target":
-                    target_initial = self._initial if isinstance(self._initial, _TargetFormData) else None
+                    target_initial = self._initial if isinstance(self._initial, TargetModel) else None
                     yield InputWithLabel(
                         Input(
-                            value=target_initial.model.id or "" if target_initial else "",
+                            value=target_initial.id or "" if target_initial else "",
                             id="modal-target-id",
                             placeholder="Optional target ID",
                         ),
@@ -469,7 +511,7 @@ class ConfigRecordFormScreen(ModalScreen[_ConfigFormData | None]):
                     )
                     yield InputWithLabel(
                         Input(
-                            value=target_initial.model.name if target_initial else "",
+                            value=target_initial.name if target_initial else "",
                             id="modal-target-name",
                             placeholder="Target name",
                         ),
@@ -481,24 +523,24 @@ class ConfigRecordFormScreen(ModalScreen[_ConfigFormData | None]):
                             [(category, category.lower()) for category in self._categories],
                             id="modal-target-category",
                             prompt="Select category…",
-                            value=target_initial.model.category if target_initial else Select.NULL,
+                            value=target_initial.category if target_initial else Select.NULL,
                             disabled=target_initial is not None,
                         )
                     yield Vertical(id="modal-target-specific-fields")
                     yield self._field_row(
                         "Locators",
                         _LocatorListWidget(
-                            target_initial.model.model_dump(mode="json")["locators"] if target_initial else [],
+                            target_initial.model_dump(mode="json")["locators"] if target_initial else [],
                             id="modal-target-locators",
                         ),
                     )
                     yield self._json_field_row(
                         "Documents",
                         "modal-target-documents",
-                        target_initial.model.model_dump(mode="json")["documents"] if target_initial else [],
+                        target_initial.model_dump(mode="json")["documents"] if target_initial else [],
                         '[{"type": "doc_type", "value": "doc_value", "description": "optional_description"}]',
                     )
-                    extra = target_initial.model.model_extra if target_initial else None
+                    extra = target_initial.model_extra if target_initial else None
                     yield self._json_field_row(
                         "Extra fields",
                         "modal-target-extra",
@@ -506,7 +548,14 @@ class ConfigRecordFormScreen(ModalScreen[_ConfigFormData | None]):
                         "{}",
                     )
                 elif self._kind == "date":
-                    date_initial = self._initial if isinstance(self._initial, _DateFormData) else None
+                    date_initial = self._initial if isinstance(self._initial, Date) else None
+                    match date_initial.date if date_initial else None:
+                        case DateRange(start=start, end=end):
+                            initial_start, initial_end = str(start), str(end)
+                        case SeretoDate() as start:
+                            initial_start, initial_end = str(start), ""
+                        case _:
+                            initial_start = initial_end = ""
                     with Horizontal(classes="field-row"):
                         yield Label("Type", classes="field-label")
                         yield Select[DateType](
@@ -517,7 +566,7 @@ class ConfigRecordFormScreen(ModalScreen[_ConfigFormData | None]):
                         )
                     yield InputWithLabel(
                         Input(
-                            value=date_initial.start if date_initial else "",
+                            value=initial_start,
                             id="modal-date-start",
                             placeholder="DD-Mmm-YYYY",
                         ),
@@ -525,7 +574,7 @@ class ConfigRecordFormScreen(ModalScreen[_ConfigFormData | None]):
                     )
                     yield InputWithLabel(
                         Input(
-                            value=date_initial.end if date_initial else "",
+                            value=initial_end,
                             id="modal-date-end",
                             placeholder="DD-Mmm-YYYY (optional)",
                         ),
@@ -533,7 +582,7 @@ class ConfigRecordFormScreen(ModalScreen[_ConfigFormData | None]):
                         id="modal-date-end-row",
                     )
                 else:
-                    person_initial = self._initial if isinstance(self._initial, _PersonFormData) else None
+                    person_initial = self._initial if isinstance(self._initial, Person) else None
                     with Horizontal(classes="field-row"):
                         yield Label("Type", classes="field-label")
                         yield Select[PersonType](
@@ -544,7 +593,7 @@ class ConfigRecordFormScreen(ModalScreen[_ConfigFormData | None]):
                         )
                     yield InputWithLabel(
                         Input(
-                            value=person_initial.name if person_initial else "",
+                            value=person_initial.name or "" if person_initial else "",
                             id="modal-person-name",
                             placeholder="Full name",
                         ),
@@ -552,7 +601,7 @@ class ConfigRecordFormScreen(ModalScreen[_ConfigFormData | None]):
                     )
                     yield InputWithLabel(
                         Input(
-                            value=person_initial.business_unit if person_initial else "",
+                            value=person_initial.business_unit or "" if person_initial else "",
                             id="modal-person-bu",
                             placeholder="Business unit",
                         ),
@@ -560,7 +609,7 @@ class ConfigRecordFormScreen(ModalScreen[_ConfigFormData | None]):
                     )
                     yield InputWithLabel(
                         Input(
-                            value=person_initial.email if person_initial else "",
+                            value=person_initial.email or "" if person_initial else "",
                             id="modal-person-email",
                             placeholder="user@example.com",
                         ),
@@ -568,7 +617,7 @@ class ConfigRecordFormScreen(ModalScreen[_ConfigFormData | None]):
                     )
                     yield InputWithLabel(
                         Input(
-                            value=person_initial.role if person_initial else "",
+                            value=person_initial.role or "" if person_initial else "",
                             id="modal-person-role",
                             placeholder="Role",
                         ),
@@ -686,8 +735,9 @@ class ConfigRecordFormScreen(ModalScreen[_ConfigFormData | None]):
         container = self.query_one("#modal-target-specific-fields", Vertical)
         container.remove_children()
         # Obtain the target model
-        target_initial = self._initial if isinstance(self._initial, _TargetFormData) else None
-        model = target_initial.model if target_initial and target_initial.model.category == category else None
+        model = (
+            self._initial if isinstance(self._initial, TargetModel) and self._initial.category == category else None
+        )
         if model is None:
             model = self._target_model_class(category)(category=category, name="temporary")
         # Extract values from the model
@@ -837,9 +887,9 @@ class ConfigRecordFormScreen(ModalScreen[_ConfigFormData | None]):
     @on(Button.Pressed, "#config-record-save")
     def handle_save(self) -> None:
         if self._kind == "target":
-            target_initial = self._initial if isinstance(self._initial, _TargetFormData) else None
+            target_initial = self._initial if isinstance(self._initial, TargetModel) else None
             if target_initial is not None:
-                category = target_initial.model.category
+                category = target_initial.category
             else:
                 selected_category = cast(str | NoSelection, self.query_one("#modal-target-category", Select).value)
                 if isinstance(selected_category, NoSelection):
@@ -855,7 +905,7 @@ class ConfigRecordFormScreen(ModalScreen[_ConfigFormData | None]):
             except (ValueError, ValidationError) as exc:
                 self.notify(str(exc), title="Invalid target", severity="error", markup=False)
                 return
-            self.dismiss(_TargetFormData(model))
+            self.dismiss(model)
         elif self._kind == "date":
             date_type = cast(DateType | NoSelection, self.query_one("#modal-date-type", Select).value)
             if isinstance(date_type, NoSelection):
@@ -871,44 +921,32 @@ class ConfigRecordFormScreen(ModalScreen[_ConfigFormData | None]):
                 date_value: SeretoDate | DateRange = start
                 if end_text:
                     date_value = DateRange(start=start, end=SeretoDate(end_text))
-                Date(type=DateType(date_type), date=date_value)
+                date = Date(type=DateType(date_type), date=date_value)
             except (ValueError, ValidationError) as exc:
                 self.notify(str(exc), title="Invalid date", severity="error", markup=False)
                 return
-            self.dismiss(
-                _DateFormData(
-                    DateType(date_type),
-                    start_text,
-                    end_text,
-                )
-            )
+            self.dismiss(date)
         else:
             person_type = cast(PersonType | NoSelection, self.query_one("#modal-person-type", Select).value)
             if isinstance(person_type, NoSelection):
                 self.notify("Select a person type.", severity="warning", timeout=3)
                 return
-            if not self.query_one("#modal-person-name", Input).value.strip():
+            name = self.query_one("#modal-person-name", Input).value.strip()
+            if not name:
                 self.notify("Person name is required.", severity="warning", timeout=3)
                 return
-            result = _PersonFormData(
-                PersonType(person_type),
-                self.query_one("#modal-person-name", Input).value.strip(),
-                self.query_one("#modal-person-bu", Input).value.strip(),
-                self.query_one("#modal-person-email", Input).value.strip(),
-                self.query_one("#modal-person-role", Input).value.strip(),
-            )
             try:
-                Person(
-                    type=result.type,
-                    name=result.name or None,
-                    business_unit=result.business_unit or None,
-                    email=result.email or None,
-                    role=result.role or None,
+                person = Person(
+                    type=PersonType(person_type),
+                    name=name,
+                    business_unit=self.query_one("#modal-person-bu", Input).value.strip() or None,
+                    email=self.query_one("#modal-person-email", Input).value.strip() or None,
+                    role=self.query_one("#modal-person-role", Input).value.strip() or None,
                 )
             except ValidationError as exc:
                 self.notify(str(exc), title="Invalid person", severity="error", markup=False)
                 return
-            self.dismiss(result)
+            self.dismiss(person)
 
     # ── Actions ───────────────────────────────────────────────────────────────
     def action_cancel(self) -> None:
@@ -1046,7 +1084,11 @@ class ConfigScreen(_PoppableScreen):
 
     def compose(self) -> ComposeResult:
         yield Header()
-        with TabbedContent(id="config-tabs"):
+        app = cast("SeretoUnifiedApp", self.app)
+        tab = self._initial_tab
+        if tab is None and app.entry_point in self.TABS:
+            tab = f"tab-{app.entry_point}"
+        with TabbedContent(id="config-tabs", initial=tab or "tab-general"):
             with TabPane("General", id="tab-general"), ScrollableContainer(id="general-form"):
                 yield InputWithLabel(Input(value=self._active_vc.id, id="cfg-id"), "ID")
                 yield InputWithLabel(Input(value=self._active_vc.name, id="cfg-name"), "Name")
@@ -1089,11 +1131,6 @@ class ConfigScreen(_PoppableScreen):
         _tabs = self.query_one("#config-tabs").query_one(Tabs)
         _orig_highlight = _tabs.__class__._highlight_active
         _tabs._highlight_active = lambda animate=True: _orig_highlight(_tabs, animate=False)  # type: ignore[method-assign]
-        tab = self._initial_tab
-        if tab is None and app.entry_point in self.TABS:
-            tab = f"tab-{app.entry_point}"
-        if tab is not None:
-            self.query_one("#config-tabs", TabbedContent).active = tab
         # Load project's configuration data
         self._shown_version = app.selected_project_version
         self._general_values = self._current_general_values()
@@ -1294,7 +1331,10 @@ class ConfigScreen(_PoppableScreen):
         self._selected_record_row = row
 
     @on(TabbedContent.TabActivated, "#config-tabs")
-    def handle_tab_activated(self) -> None:
+    def handle_tab_activated(self, event: TabbedContent.TabActivated) -> None:
+        app = cast("SeretoUnifiedApp", self.app)
+        if app.entry_point in self.TABS and event.pane.id != f"tab-{app.entry_point}":
+            app.cancel_launch_auto_exit()
         self.query(".target-row.selected, .date-row.selected, .person-row.selected").remove_class("selected")
         self._selected_record_row = None
         self.refresh_bindings()
@@ -1367,113 +1407,39 @@ class ConfigScreen(_PoppableScreen):
     # ── Targets tab actions ────────────────────────────────────────────────────
     def _open_target_form(self, target: Target | None = None) -> None:
         original = target.data if target is not None else None
-        initial = _TargetFormData(original) if original is not None else None
         version = self._shown_version
-        app: SeretoUnifiedApp = self.app  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
-        dialog = ConfigRecordFormScreen("target", categories=app.categories, initial=initial)
+        app = cast("SeretoUnifiedApp", self.app)
+        dialog = ConfigRecordFormScreen("target", categories=app.categories, initial=original)
         self._track_record_dialog(dialog, original)
-        self.app.push_screen(
-            dialog,
-            callback=lambda result: self._save_target(result, original, version),
-        )
 
-    def _save_target(self, result: _ConfigFormData | None, original: TargetModel | None, version: str | None) -> None:
-        if not isinstance(result, _TargetFormData) or not self._is_version_shown(version):
-            return
-        target_model = result.model
-
-        if original is not None:
-            project = self.app.project  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        def on_target_form_closed(result: _ConfigFormData | None) -> None:
+            if not isinstance(result, TargetModel) or not self._is_version_shown(version):
+                return
             vc = self._active_vc
-            index = self._locate((t.data for t in vc.targets), original, "target")
-            if index is None:
-                return
-            target = vc.targets[index - 1]
-            old_path = target.path
-            new_path = old_path.parent / (target_model.uname + target.version.path_suffix)
-
-            if new_path != old_path:
-                conflicting_target = any(
-                    existing.data.uname == target_model.uname
-                    for existing_index, existing in enumerate(vc.targets)
-                    if existing_index != index - 1
-                )
-                if conflicting_target:
-                    self.notify(
-                        f"A target named {target_model.name!r} already exists in this category.",
-                        title="Failed to update target",
-                        severity="error",
-                        markup=False,
-                    )
+            edit_index = None
+            if original is not None:
+                edit_index = self._locate((t.data for t in vc.targets), original, "target")
+                if edit_index is None:
                     return
-                if new_path.exists():
-                    self.notify(
-                        f"Target directory already exists: {new_path}",
-                        title="Failed to update target",
-                        severity="error",
-                        markup=False,
-                    )
-                    return
-
-            renamed = False
             try:
-                if new_path != old_path:
-                    old_path.rename(new_path)
-                    renamed = True
-
-                vc.targets[index - 1] = Target.load(
-                    data=target_model,
-                    path=new_path,
-                    version=target.version,
-                    templates=project.settings.templates_path,
-                )
-                project.config.save()
-            except Exception as exc:
-                vc.targets[index - 1] = target
-                if renamed:
-                    try:
-                        new_path.rename(old_path)
-                    except OSError as rollback_exc:
-                        self.notify(
-                            str(rollback_exc),
-                            title="Failed to restore target directory",
-                            severity="error",
-                            markup=False,
-                        )
-                self._save_failed(exc, "Failed to update target")
+                outcome = _save_target(app.project, vc, result, edit_index)
+            except _TargetRenameConflict as exc:
+                self.notify(str(exc), title="Failed to update target", severity="error", markup=False)
+                return
+            except _TARGET_SAVE_ERRORS as exc:
+                self._save_failed(exc, "Failed to create target" if edit_index is None else "Failed to update target")
                 return
 
+            if outcome == "added" and app.finish_action("targets", "Target added."):
+                return
             self._refresh_targets()
-            self.notify(target_model.name, title="Target updated", timeout=3)
-            for screen in self.app.screen_stack:
+            self.notify(result.name, title="Target added" if outcome == "added" else "Target updated", timeout=3)
+            for screen in app.screen_stack:
                 if isinstance(screen, ProjectBrowserScreen):
                     screen.refresh_content()
                     break
-            return
 
-        project = self.app.project  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
-
-        try:
-            new_target = Target.new(
-                data=target_model,
-                project_path=project.path,
-                templates=project.settings.templates_path,
-                version=self._active_vc.version,
-            )
-            self._active_vc.add_target(new_target)
-            project.config.save()
-        except Exception as exc:
-            self._save_failed(exc, "Failed to create target")
-            return
-
-        self._refresh_targets()
-        self.notify(target_model.name, title="Target added", timeout=3)
-
-        # Refresh the project browser to show the new target
-        for screen in self.app.screen_stack:
-            if isinstance(screen, ProjectBrowserScreen):
-                screen.refresh_content()
-                break
+        app.push_screen(dialog, callback=on_target_form_closed)
 
     def _do_remove_target(self, original: TargetModel, version: str | None) -> None:
         if not self._is_version_shown(version):
@@ -1542,74 +1508,34 @@ class ConfigScreen(_PoppableScreen):
 
     # ── Dates tab actions ──────────────────────────────────────────────────────
     def _open_date_form(self, date: Date | None = None) -> None:
-        initial: _DateFormData | None = None
         version = self._shown_version
-        if date is not None:
-            match date.date:
-                case DateRange():
-                    start, end = str(date.date.start), str(date.date.end)
-                case _:
-                    start, end = str(date.date), ""
-            initial = _DateFormData(date.type, start, end)
-        dialog = ConfigRecordFormScreen("date", initial=initial)
+        dialog = ConfigRecordFormScreen("date", initial=date)
         self._track_record_dialog(dialog, date)
-        self.app.push_screen(
-            dialog,
-            callback=lambda result: self._save_date(result, date, version),
-        )
 
-    def _save_date(self, result: _ConfigFormData | None, original: Date | None, version: str | None) -> None:
-        if not isinstance(result, _DateFormData) or not self._is_version_shown(version):
-            return
-        if not result.start:
-            self.notify("Start date is required.", severity="warning", timeout=3)
-            return
+        def on_date_form_closed(result: _ConfigFormData | None) -> None:
+            if not isinstance(result, Date) or not self._is_version_shown(version):
+                return
 
-        try:
-            start = SeretoDate(result.start)
-        except ValueError:
-            self.notify(f"Invalid start date: {result.start!r}. Use DD-Mmm-YYYY.", severity="error", markup=False)
-            return
-
-        date_value: SeretoDate | DateRange
-
-        if result.end:
+            app = cast("SeretoUnifiedApp", self.app)
+            version_config = self._active_vc
+            edit_index = None
+            if date is not None:
+                edit_index = self._locate(version_config.dates, date, "date")
+                if edit_index is None:
+                    return
             try:
-                end = SeretoDate(result.end)
-            except ValueError:
-                self.notify(f"Invalid end date: {result.end!r}. Use DD-Mmm-YYYY.", severity="error", markup=False)
+                outcome = _save_date(app.project.config, version_config, result, edit_index)
+            except (OSError, SeretoConflictError, ValidationError) as exc:
+                self._save_failed(exc, "Failed to save date")
                 return
-            try:
-                date_value = DateRange(start=start, end=end)
-            except Exception as exc:
-                self.notify(str(exc), title="Invalid date range", severity="error", markup=False)
+
+            message = "Date added." if outcome == "added" else "Date updated."
+            if outcome == "added" and app.finish_action("dates", message):
                 return
-        else:
-            date_value = start
+            self._refresh_dates()
+            self.notify(message, timeout=3)
 
-        try:
-            new_date = Date(type=result.type, date=date_value)
-        except Exception as exc:
-            self.notify(str(exc), title="Failed to save date", severity="error", markup=False)
-            return
-
-        index = None
-        if original is not None:
-            index = self._locate(self._active_vc.dates, original, "date")
-            if index is None:
-                return
-        try:
-            if index is not None:
-                self._active_vc.dates[index - 1] = new_date
-            else:
-                self._active_vc.add_date(new_date)
-            self.app.project.config.save()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
-        except Exception as exc:
-            self._save_failed(exc, "Failed to save date")
-            return
-
-        self._refresh_dates()
-        self.notify("Date updated." if index is not None else "Date added.", timeout=3)
+        self.app.push_screen(dialog, callback=on_date_form_closed)
 
     def _do_remove_date(self, original: Date, version: str | None) -> None:
         if not self._is_version_shown(version):
@@ -1628,57 +1554,32 @@ class ConfigScreen(_PoppableScreen):
     # ── People tab actions ─────────────────────────────────────────────────────
     def _open_person_form(self, person: Person | None = None) -> None:
         version = self._shown_version
-        initial = (
-            _PersonFormData(
-                person.type,
-                person.name or "",
-                person.business_unit or "",
-                person.email or "",
-                person.role or "",
-            )
-            if person is not None
-            else None
-        )
-        dialog = ConfigRecordFormScreen("person", initial=initial)
+        dialog = ConfigRecordFormScreen("person", initial=person)
         self._track_record_dialog(dialog, person)
-        self.app.push_screen(
-            dialog,
-            callback=lambda result: self._save_person(result, person, version),
-        )
 
-    def _save_person(self, result: _ConfigFormData | None, original: Person | None, version: str | None) -> None:
-        if not isinstance(result, _PersonFormData) or not self._is_version_shown(version):
-            return
-
-        try:
-            new_person = Person(
-                type=result.type,
-                name=result.name or None,
-                business_unit=result.business_unit or None,
-                email=result.email or None,
-                role=result.role or None,
-            )
-        except Exception as exc:
-            self.notify(str(exc), title="Failed to save person", severity="error", markup=False)
-            return
-
-        index = None
-        if original is not None:
-            index = self._locate(self._active_vc.people, original, "person")
-            if index is None:
+        def on_person_form_closed(result: _ConfigFormData | None) -> None:
+            if not isinstance(result, Person) or not self._is_version_shown(version):
                 return
-        try:
-            if index is not None:
-                self._active_vc.people[index - 1] = new_person
-            else:
-                self._active_vc.add_person(new_person)
-            self.app.project.config.save()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
-        except Exception as exc:
-            self._save_failed(exc, "Failed to save person")
-            return
+            app = cast("SeretoUnifiedApp", self.app)
+            vc = self._active_vc
+            edit_index = None
+            if person is not None:
+                edit_index = self._locate(vc.people, person, "person")
+                if edit_index is None:
+                    return
+            try:
+                outcome = _save_person(app.project.config, vc, result, edit_index)
+            except (OSError, SeretoConflictError, ValidationError) as exc:
+                self._save_failed(exc, "Failed to save person")
+                return
 
-        self._refresh_people()
-        self.notify("Person updated." if index is not None else "Person added.", timeout=3)
+            message = "Person added." if outcome == "added" else "Person updated."
+            if outcome == "added" and app.finish_action("people", message):
+                return
+            self._refresh_people()
+            self.notify(message, timeout=3)
+
+        self.app.push_screen(dialog, callback=on_person_form_closed)
 
     def _do_remove_person(self, original: Person, version: str | None) -> None:
         if not self._is_version_shown(version):
@@ -2324,6 +2225,10 @@ class TuiPlugin:
     enabled in global settings), exactly mirroring how ``register_commands`` is
     used for CLI commands.
 
+    To support ``exit_after_action``, call ``app.finish_action(entry_id, message)``
+    after the action succeeds, before dismissing or replacing the launch screen.
+    If it returns ``True``, skip the normal UI follow-up: the app is exiting.
+
     Required class attributes:
         label (str): Text shown on the action-bar button within home page.
         screen (Callable[[SeretoUnifiedApp], Screen]): Factory invoked with the
@@ -2504,7 +2409,7 @@ class ProjectBrowserScreen(Screen[None]):
         if app.entry_point is not None:
             action = next((a for a in _ACTION_REGISTRY if a.id == app.entry_point), None)
             if action is not None:
-                self._open_entry(action)
+                self._open_entry(action, at_launch=True)
 
     def _populate_action_bar(self) -> None:
         """Inject one Button per registered action into the action bar."""
@@ -2524,14 +2429,22 @@ class ProjectBrowserScreen(Screen[None]):
         if action is not None:
             self._open_entry(action)
 
-    def _open_entry(self, action: _TuiEntry) -> None:
+    def _open_entry(self, action: _TuiEntry, *, at_launch: bool = False) -> None:
         app: SeretoUnifiedApp = self.app  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
         if action.requires_project and app.current_project is None:
-            self.notify("Select a project first.", severity="warning", timeout=3)
+            if at_launch:
+                app.exit(return_code=1, message="[Error] Not inside project's (sub)directory!")
+
+            else:
+                self.notify("Select a project first.", severity="warning", timeout=3)
             return
         for precursor in _precursor_chain(action):
-            self.app.push_screen(precursor.screen(app))
-        self.app.push_screen(action.screen(app))
+            app.push_screen(precursor.screen(app))
+        screen = action.screen(app)
+        if at_launch:
+            app.push_launch_screen(screen)
+        else:
+            app.push_screen(screen)
 
     @on(Button.Pressed, "#new-project-btn")
     def _on_new_project_btn(self) -> None:
@@ -2840,10 +2753,12 @@ class SeretoUnifiedApp(App[None]):
         plugin_context: object | None = None,
         *,
         settings: Settings | None = None,
+        exit_after_action: bool = False,
     ) -> None:
         super().__init__()
         self.settings = settings if settings is not None else load_settings_function()
         self.entry_point = entry_point
+        self._exit_after_action = exit_after_action
         self.plugin_context = plugin_context
         self._watching = False
         self._project_watcher: ProjectWatcher | None = None
@@ -3014,12 +2929,32 @@ class SeretoUnifiedApp(App[None]):
                 )
         self.project_revision += 1
 
-    def action_focus_search(self) -> None:
-        """Called by :class:`~sereto.tui.finding.AddSubFindingScreen` after saving.
+    def push_launch_screen(self, screen: Screen[Any]) -> None:
+        if self._exit_after_action:
 
-        Walks the screen stack to find :class:`FindingSearchScreen` and focuses
-        its search input. Also refreshes the project browser detail panel.
-        """
+            def on_screen_changed(active: Screen[Any]) -> None:
+                # Modal forms and previews above the launch screen are part of its workflow.
+                if active is not screen and (screen not in self.screen_stack or not isinstance(active, ModalScreen)):
+                    self.cancel_launch_auto_exit()
+
+            self.screen_change_signal.subscribe(self, on_screen_changed, immediate=True)
+        self.push_screen(screen)
+
+    def cancel_launch_auto_exit(self) -> None:
+        if self._exit_after_action:
+            self._exit_after_action = False
+            self.screen_change_signal.unsubscribe(self)
+
+    def finish_action(self, entry_point: str, message: str) -> bool:
+        """Report success; exit only if auto-exit is still pending for this entry point."""
+        if not self._exit_after_action or self.entry_point != entry_point:
+            return False
+        self.cancel_launch_auto_exit()
+        self.exit(message=message)
+        return True
+
+    def action_focus_search(self) -> None:
+        """Focus the finding search input and refresh the project browser detail panel."""
         for screen in reversed(self.screen_stack):
             if isinstance(screen, FindingSearchScreen):
                 screen.action_focus_search()
@@ -3080,6 +3015,8 @@ async def launch_tui(
     entry_point: str | None = None,
     project: Project | None = None,
     plugin_context: object | None = None,
+    *,
+    exit_after_action: bool = False,
 ) -> None:
     """Launch the unified SeReTo TUI.
 
@@ -3091,9 +3028,18 @@ async def launch_tui(
         plugin_context: Optional opaque object for the plugin whose entry point is
             being launched (e.g. CLI-supplied credentials/options).  Read back via
             ``app.plugin_context`` inside that plugin's own screen factory.
+        exit_after_action: Exit when the entry workflow reports success (for
+            example, after a new date is saved). Leaving the starting screen
+            or tab disarms auto-exit for the rest of the session.
     """
     _register_builtin_actions()
     # First-run prompts run their own event loop, so keep them off the TUI loop.
     settings = await asyncio.to_thread(load_settings_function)
-    app = SeretoUnifiedApp(entry_point=entry_point, project=project, plugin_context=plugin_context, settings=settings)
+    app = SeretoUnifiedApp(
+        entry_point=entry_point,
+        project=project,
+        plugin_context=plugin_context,
+        settings=settings,
+        exit_after_action=exit_after_action,
+    )
     await app.run_async()

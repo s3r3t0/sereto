@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Enforce Ruff security (flake8-bandit) rules and lint the test suite. Align the Ruff version across Tox, pre-commit, and the `dev` extra.
 - Rewrite `AGENTS.md` into a concise guide for coding agents, with verification commands and security rules.
+- Return to the CLI or REPL after successfully finishing an action (adding a date, person, target, or finding) from a command. The TUI is kept open on save if it was launched using the main entry points (sereto (tui)) or user navigated away from the command's starting tab or screen.
 
 ## [0.10.0] - 2026-11-20
 
