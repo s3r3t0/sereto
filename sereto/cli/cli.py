@@ -351,7 +351,7 @@ def config_dates_add(
     )
 
     if not non_interactive:
-        asyncio.run(launch_tui(entry_point="dates", project=ctx))
+        asyncio.run(launch_tui(entry_point="dates", project=ctx, exit_after_action=True))
         return
 
     add_dates_config(
@@ -488,7 +488,7 @@ def config_people_add(
 
     if not non_interactive:
         # Interactive mode, launch the TUI for adding a person
-        asyncio.run(launch_tui(entry_point="people", project=ctx))
+        asyncio.run(launch_tui(entry_point="people", project=ctx, exit_after_action=True))
         return
 
     # Non-interactive mode, build the person from the provided options
@@ -615,7 +615,7 @@ def config_targets_add(
 
     if not non_interactive:
         # Interactive mode, launch the TUI for adding a target
-        asyncio.run(launch_tui(entry_point="targets", project=ctx))
+        asyncio.run(launch_tui(entry_point="targets", project=ctx, exit_after_action=True))
         return
 
     # Non-interactive mode, add the target using the provided options
@@ -770,7 +770,7 @@ def finding_add(
     )
 
     if not non_interactive:
-        asyncio.run(launch_tui(entry_point="findings_add", project=ctx))
+        asyncio.run(launch_tui(entry_point="findings_add", project=ctx, exit_after_action=True))
         return
 
     if not template_path:

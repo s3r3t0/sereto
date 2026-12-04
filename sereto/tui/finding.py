@@ -1,7 +1,9 @@
-import asyncio
+"""Finding template search, preview, and sub-finding creation."""
+
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import frontmatter
 from jinja2 import Environment
@@ -10,32 +12,23 @@ from rich.markup import escape
 from rich.syntax import Syntax
 from rich.text import Text
 from textual import events, on
-from textual.app import App, ComposeResult
+from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, Horizontal, ScrollableContainer, Vertical
 from textual.screen import ModalScreen
 from textual.types import NoSelection
 from textual.widget import Widget
-from textual.widgets import (
-    Button,
-    Footer,
-    Header,
-    Input,
-    OptionList,
-    Rule,
-    Select,
-    SelectionList,
-    Static,
-    Switch,
-)
+from textual.widgets import Button, Footer, Header, Input, OptionList, Rule, Select, SelectionList, Static, Switch
 from textual.widgets.option_list import Option
+from tomlkit.exceptions import TOMLKitError
 
 from sereto.enums import Risk
-from sereto.exceptions import SeretoValueError
+from sereto.exceptions import SeretoException, SeretoValueError
 from sereto.extract import extract_text_from_jinja
 from sereto.models.finding import FindingTemplateFrontmatterModel, VarsMetadataModel
-from sereto.project import Project
 from sereto.target import Target
+from sereto.tui.app import PoppableScreen
+from sereto.tui.plugins import ScreenFactory, TuiPlugin
 from sereto.tui.search import (
     FINDING_SEARCH_FIELDS,
     FuzzyMatcher,
@@ -54,9 +47,8 @@ from sereto.tui.search import (
 from sereto.tui.widgets.input import InputWithLabel, ListWidget, SelectWithLabel
 from sereto.utils import lower_alphanum
 
-_NEW_GROUP_SENTINEL = "__new_group__"
-_GROUP_HINT_SENTINEL = "__group_hint__"
-_SYNC_ICON = "\u27f3"  # ⟳ clockwise gapped circle arrow
+if TYPE_CHECKING:
+    from sereto.tui.app import SeretoUnifiedApp
 
 
 @dataclass
@@ -69,6 +61,30 @@ class FindingMetadata:
     keywords: list[str]
     group_hint: str | None
     text: dict[str, str]
+
+
+def load_finding_metadata(path: Path, category: str) -> FindingMetadata:
+    metadata, content = frontmatter.parse(path.read_text(encoding="utf-8"))
+    # Parse the template into an AST without rendering it.
+    env = Environment()  # noqa: S701
+    ast = env.parse(content)
+    extracted_text = extract_text_from_jinja(ast)
+
+    try:
+        data = FindingTemplateFrontmatterModel.model_validate(metadata)
+    except ValidationError as ex:
+        raise SeretoValueError(f"invalid template metadata in '{path}'") from ex
+
+    return FindingMetadata(
+        path=path,
+        category=category,
+        name=data.name,
+        risk=data.risk,
+        variables=data.variables,
+        keywords=data.keywords,
+        group_hint=data.group_hint,
+        text=extracted_text,
+    )
 
 
 class FindingPreviewScreen(ModalScreen[None]):
@@ -112,28 +128,30 @@ class FindingPreviewScreen(ModalScreen[None]):
         if self._finding is None:
             self.dismiss()
             return
-        app: SeretoApp = self.app  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+        app = cast("SeretoUnifiedApp", self.app)
         self.dismiss()
-        app.push_screen(
-            AddSubFindingScreen(
-                templates=app.project.settings.templates_path,
-                finding=self._finding,
-                title="Add sub-finding",
-            )
-        )
+        _open_sub_finding_form(app, self._finding)
+
+
+_NEW_GROUP_SENTINEL = "__new_group__"
+_GROUP_HINT_SENTINEL = "__group_hint__"
+_SYNC_ICON = "\u27f3"  # ⟳ clockwise gapped circle arrow
 
 
 class AddSubFindingScreen(ModalScreen[None]):
     BINDINGS = [Binding("escape", "dismiss", "Dismiss finding")]
 
-    def __init__(self, templates: DirectoryPath, finding: FindingMetadata, title: str) -> None:
+    def __init__(
+        self, templates: DirectoryPath, finding: FindingMetadata, title: str, *, on_saved: Callable[[str], None]
+    ) -> None:
         super().__init__()
         self.templates = templates
         self.finding = finding
         self.title = title
+        self._on_saved = on_saved
 
     def compose(self) -> ComposeResult:
-        app: SeretoApp = self.app  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+        app = cast("SeretoUnifiedApp", self.app)
         all_targets = [t for v in app.project.config.versions for t in app.project.config.at_version(v).targets]
 
         with ScrollableContainer(id="add-sub-finding"):
@@ -418,7 +436,7 @@ class AddSubFindingScreen(ModalScreen[None]):
         Raises:
             SeretoValueError: If the target is not found.
         """
-        app: SeretoApp = self.app  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+        app = cast("SeretoUnifiedApp", self.app)
 
         target_select = cast(Select[str], self.select_target.query_one(Select))
         all_targets = [t for v in app.project.config.versions for t in app.project.config.at_version(v).targets]
@@ -440,8 +458,6 @@ class AddSubFindingScreen(ModalScreen[None]):
     @on(Button.Pressed, "#save-sub-finding")
     def save_sub_finding(self) -> None:
         """Handle Save button press event."""
-        app: SeretoApp = self.app  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
-
         # Retrieve the values from the inputs
         # - name
         sub_finding_name = self.input_name.value
@@ -498,14 +514,63 @@ class AddSubFindingScreen(ModalScreen[None]):
                 group_uname=selected_group,
                 group_name=group_name,
             )
-        except Exception as ex:
+        except (OSError, SeretoException, ValueError, TOMLKitError) as ex:
             self.notify(title="Failed to add sub-finding", message=str(ex), severity="error", markup=False)
             return
 
-        # Navigate back, focus on the search input field
-        self.dismiss()
-        self.notify(message=sub_finding_name, title="Sub-finding successfully added")
+        self._on_saved(sub_finding_name)
+
+
+def _open_sub_finding_form(app: "SeretoUnifiedApp", finding: FindingMetadata) -> None:
+    def on_saved(name: str) -> None:
+        if app.finish_action("findings_add", "Sub-finding successfully added."):
+            return
+        dialog.dismiss()
+        app.notify(message=name, title="Sub-finding successfully added")
         app.action_focus_search()
+
+    dialog = AddSubFindingScreen(
+        templates=app.project.settings.templates_path, finding=finding, title="Add sub-finding", on_saved=on_saved
+    )
+    app.push_screen(dialog)
+
+
+class FindingsAddPlugin(TuiPlugin):
+    label = "Add finding"
+    id = "findings_add"
+    binding = "a"
+
+    screen: ClassVar[ScreenFactory] = staticmethod(lambda app: FindingSearchScreen())
+
+
+class FindingSearchScreen(PoppableScreen):
+    """Full-screen wrapper around :class:`SearchWidget` for the unified TUI.
+
+    Pushed on top of :class:`~sereto.tui.project.ProjectBrowserScreen` when the user wants to add a
+    new finding to the currently selected project.
+    """
+
+    def compose(self) -> ComposeResult:
+        search = SearchWidget()
+        search.id = "search"
+        yield Header()
+        yield search
+        yield Footer()
+
+    def on_mount(self) -> None:
+        app = cast("SeretoUnifiedApp", self.app)
+        all_targets = [t for v in app.project.config.versions for t in app.project.config.at_version(v).targets]
+        if not all_targets:
+            self.notify(
+                "No targets found in this project. Add them via 'Config' button.", severity="warning", timeout=3
+            )
+            app.pop_screen()
+            return
+        self.query_one(SearchWidget).input_field.focus()
+
+    def action_focus_search(self) -> None:
+        """Re-focus the search input after a sub-finding has been saved."""
+        self.query_one(SearchWidget).input_field.focus()
 
 
 class SearchWidget(Widget):
@@ -526,40 +591,17 @@ class SearchWidget(Widget):
         self._load_findings()
 
     def _load_findings(self) -> None:
-        app: SeretoApp = self.app  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+        app = cast("SeretoUnifiedApp", self.app)
 
         for category in app.categories:
             findings_path = app.project.settings.templates_path / "categories" / category.lower() / "findings"
             for finding in findings_path.glob("*.md.j2"):
-                file_text = finding.read_text(encoding="utf-8")
-                metadata, content = frontmatter.parse(file_text)
-                # Extract clean text from the template file
-                # Only parses the template into an AST; nothing is rendered
-                env = Environment()  # noqa: S701
-                ast = env.parse(content)
-                extracted_text = extract_text_from_jinja(ast)
-
-                try:
-                    data = FindingTemplateFrontmatterModel.model_validate(metadata)
-                except ValidationError as ex:
-                    raise SeretoValueError(f"invalid template metadata in '{finding}'") from ex
-
-                self.findings.append(
-                    FindingMetadata(
-                        path=finding,
-                        category=category,
-                        name=data.name,
-                        risk=data.risk,
-                        variables=data.variables,
-                        keywords=data.keywords,
-                        group_hint=data.group_hint,
-                        text=extracted_text,
-                    )
-                )
+                metadata = load_finding_metadata(finding, category)
+                self.findings.append(metadata)
                 self.documents.append(
                     SearchDocument(
-                        payload=self.findings[-1],
-                        fields=self._build_document_fields(self.findings[-1]),
+                        payload=metadata,
+                        fields=self._build_document_fields(metadata),
                     )
                 )
 
@@ -578,7 +620,7 @@ class SearchWidget(Widget):
         return fields
 
     def compose(self) -> ComposeResult:
-        app: SeretoApp = self.app  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+        app = cast("SeretoUnifiedApp", self.app)
 
         self.input_field = Input(
             placeholder='Search by name, keyword, or group_hint. Try impact:rce or description:"sql injection".',
@@ -767,7 +809,7 @@ class SearchWidget(Widget):
             return
         file = option.result.document.payload.path.read_text(encoding="utf-8")
 
-        app: SeretoApp = self.app  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+        app = cast("SeretoUnifiedApp", self.app)
         app.push_screen(
             FindingPreviewScreen(
                 title="Finding preview",
@@ -784,7 +826,7 @@ class SearchWidget(Widget):
         if not isinstance(option, FindingOption):
             return
         file = option.result.document.payload.path.read_text(encoding="utf-8")
-        app: SeretoApp = self.app  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+        app = cast("SeretoUnifiedApp", self.app)
         app.push_screen(
             FindingPreviewScreen(
                 title="Finding preview",
@@ -801,14 +843,8 @@ class SearchWidget(Widget):
             return
         option = self.result_list.get_option_at_index(self.result_list.highlighted)
         if isinstance(option, FindingOption):
-            app: SeretoApp = self.app  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
-            app.push_screen(
-                AddSubFindingScreen(
-                    templates=app.project.settings.templates_path,
-                    finding=option.result.document.payload,
-                    title="Add sub-finding",
-                )
-            )
+            app = cast("SeretoUnifiedApp", self.app)
+            _open_sub_finding_form(app, option.result.document.payload)
 
 
 class FindingOption(Option):
@@ -913,51 +949,3 @@ class FindingOption(Option):
             )
             details.append(field_scores)
         return Text(" | ".join(details), style="dim")
-
-
-class SeretoApp(App[None]):
-    """A SeReTo Textual CLI interface."""
-
-    CSS_PATH = "finding.tcss"
-    TITLE = "SeReTo"
-    SUB_TITLE = "Security Reporting Tool"
-    BINDINGS = [Binding("/", "focus_search", "Focus on search")]
-
-    def __init__(
-        self,
-        project: Project,
-        categories: list[str],
-    ) -> None:
-        super().__init__()
-        self.project = project
-        self.categories = categories
-
-    def compose(self) -> ComposeResult:
-        """Add widgets to the app."""
-        # adding findings only works if there is at least one target
-        if len(self.project.config.last_config.targets) == 0:
-            raise SeretoValueError("no targets found in the configuration")
-
-        search = SearchWidget()
-        search.id = "search"
-        search.classes = "dropdown"
-
-        yield Header()
-        yield search
-        yield Footer()
-
-    def action_focus_search(self) -> None:
-        """Focus on the search input field."""
-        self.query_one("#search", SearchWidget).input_field.focus()
-
-
-async def launch_finding_tui(project: Project | None = None) -> None:
-    if project is None:
-        project = Project()
-    categories = sorted([c.upper() for c in project.settings.categories])
-    app = SeretoApp(project=project, categories=categories)
-    await app.run_async()
-
-
-if __name__ == "__main__":
-    asyncio.run(launch_finding_tui())
