@@ -1,10 +1,12 @@
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
 
+from sereto.cli.config import add_target, edit_config
 from sereto.exceptions import SeretoPathError, SeretoValueError
 from sereto.project import Project, resolve_project_directory
 
@@ -245,6 +247,55 @@ def _write_minimal_project(root: Path, folder_name: str, config_id: str) -> Path
     }
     (project_dir / "config.json").write_text(json.dumps(config_payload), encoding="utf-8")
     return project_dir
+
+
+@pytest.mark.parametrize("legacy_id", [None, "old-id"])
+def test_reload_after_reusing_migrated_target_name(projects_root, templates_dir, monkeypatch, legacy_id):
+    project_path = _write_minimal_project(projects_root, "PRJ", "PRJ")
+    config_path = project_path / "config.json"
+    payload = json.loads(config_path.read_text(encoding="utf-8"))
+    payload["sereto_version"] = "0.10.0"
+    legacy_target = {"category": "dast", "name": "Alpha"}
+    if legacy_id is not None:
+        legacy_target["id"] = legacy_id
+    payload["version_configs"]["v1.0"]["targets"] = [legacy_target]
+    config_path.write_text(json.dumps(payload), encoding="utf-8")
+    legacy_dir = project_path / "target_dast_alpha"
+    legacy_dir.mkdir()
+    (legacy_dir / "findings.toml").touch()
+    skeleton = templates_dir / "categories" / "dast" / "skel"
+    skeleton.mkdir(parents=True)
+    (skeleton / "findings.toml").touch()
+    monkeypatch.setattr("sereto.models.target.load_settings_function", lambda: SimpleNamespace(categories=["dast"]))
+    project = Project(
+        _project_path=project_path, _settings=SimpleNamespace(templates_path=templates_dir, risk_due_dates={})
+    )
+    version = project.config.last_version
+    assert project.config.at_version(version).targets[0].data.id == "dast_alpha"
+    assert str(project.config.sereto_version) == "0.11.0"
+    assert json.loads(config_path.read_text(encoding="utf-8")) == payload
+
+    def rename_target(text, extension):
+        edited = json.loads(text)
+        edited["version_configs"]["v1.0"]["targets"][0]["name"] = "Alpha old"
+        return json.dumps(edited)
+
+    monkeypatch.setattr("sereto.cli.config.click.edit", rename_target)
+    edit_config(project)
+    assert str(project.config.sereto_version) == "0.11.0"
+    add_target(project_path, templates_dir, project.config, ["dast"], category="dast", target_name="Alpha")
+    new_id = project.config.at_version(version).targets[1].data.id
+
+    project.reload()
+
+    assert new_id != "dast_alpha"
+    assert [(t.data.name, t.data.id, t.path) for t in project.config.at_version(version).targets] == [
+        ("Alpha old", "dast_alpha", project_path / "target_dast_alpha"),
+        ("Alpha", new_id, project_path / f"target_{new_id}"),
+    ]
+    saved = json.loads(config_path.read_text(encoding="utf-8"))
+    assert saved["sereto_version"] == "0.11.0"
+    assert saved.keys() == {"sereto_version", "version_configs"}
 
 
 def test_resolve_project_directory_prefers_directory_name(projects_root: Path, templates_dir: Path):

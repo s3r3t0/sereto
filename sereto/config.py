@@ -660,7 +660,7 @@ class Config:
         """Validate and persist an edit before updating both the file on disk and live configuration."""
         try:
             payload = data.model_dump_json(warnings="error") if isinstance(data, ConfigModel) else data
-            model = ConfigModel.model_validate_json(payload)
+            model = ConfigModel.model_validate_json(payload, context={"project_path": self.path.parent})
         except (ValidationError, PydanticSerializationError) as exc:
             raise SeretoValueError(f"invalid config\n\n{exc}") from exc
 

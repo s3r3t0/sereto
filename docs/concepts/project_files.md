@@ -64,12 +64,19 @@ layouts remain in use after a display-name change.
 Use `target.data.id` for selection within a version and `target.data.name` for
 display labels.
 
-Templates that previously used `target.uname` for paths should
-use `target.directory_name` instead, and `target.data.uname` should be replaced
-with `target.data.id`. Both `uname` properties are kept only as temporary
-compatibility aliases and will be removed in a future release.
+Templates that previously used `target.uname` for paths should use
+`target.directory_name` instead. `target.data.uname` returns `target_<id>`
+without a version suffix (for example, `target_dast_portal`).
+Use `target.data.id` for target selection or `target.directory_name` for the
+actual directory name, including any version suffix. Both `uname` properties
+are kept for temporary compatibility and will be removed in a future release.
 
 Legacy directories keep their existing names. The portion between the target_ prefix and any version suffix becomes the target’s ID — for example, target_dast_portal_v2.0 yields ID dast_portal.
+
+SeReTo checks for legacy name-based directories only when `config.json` records
+a `sereto_version` below `0.11.0`. After legacy directory adoption and config
+validation succeed, SeReTo updates the version in memory. The next save writes
+that version and the adopted IDs together.
 
 ### `findings`
 

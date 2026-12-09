@@ -17,6 +17,8 @@ from sereto.models.target import (
 from sereto.models.version import ProjectVersion, SeretoVersion
 from sereto.utils import lower_alphanum
 
+STABLE_TARGET_IDS_VERSION = SeretoVersion.from_str("0.11.0")
+
 
 class VersionConfigModel(SeretoBaseModel):
     """Model with core attributes for a specific version of the project configuration.
@@ -59,7 +61,7 @@ class ConfigModel(SeretoBaseModel):
     """Model representing the full project configuration in config.json file.
 
     Attributes:
-        sereto_version: Version of SeReTo which produced the config.
+        sereto_version: Version of SeReTo that produced the config, at least 0.11.0 for stable target IDs.
         version_configs: Configuration for each version of the Project.
     """
 
@@ -69,12 +71,12 @@ class ConfigModel(SeretoBaseModel):
     @field_validator("version_configs", mode="before")
     @classmethod
     def adopt_existing_target_directories(cls, value: Any, info: ValidationInfo) -> Any:
-        """Adopt existing target directories with legacy naming conventions.
+        """Adopt name-based directories only for configs older than the stable-ID format."""
+        # Check if the config is already migrated to stable target IDs
+        version = info.data.get("sereto_version")
+        if not isinstance(version, SeretoVersion) or version >= STABLE_TARGET_IDS_VERSION:
+            return value
 
-        Reject conflicting ID-based and category/name directories rather than guessing
-        whether the configuration has already been migrated. Otherwise preserve existing
-        ID-based directories or adopt legacy directories. Leave missing-ID generation to the target model.
-        """
         project_path = info.context.get("project_path") if info.context else None
         if not isinstance(project_path, Path) or not isinstance(value, dict):
             return value
@@ -107,7 +109,6 @@ class ConfigModel(SeretoBaseModel):
                                 f"Ambiguous target directories for target {target['name']!r} in {version}: "
                                 f"both ID-based '{id_directory_name}' "
                                 f"and legacy '{legacy_name}' exist. "
-                                "Cannot determine whether the configuration has already been migrated. "
                                 "Verify and resolve the ambiguity manually."
                             )
                         if not existing_id_directory:
@@ -131,6 +132,14 @@ class ConfigModel(SeretoBaseModel):
                 targets.append(target)
             versions[version] = {**config, "targets": targets}
         return versions
+
+    @model_validator(mode="after")
+    def mark_target_ids_migrated(self, info: ValidationInfo) -> Self:
+        """Advance the version only after legacy (name-based targets' dirs) adoption and validation."""
+        project_path = info.context.get("project_path") if info.context else None
+        if isinstance(project_path, Path) and self.sereto_version < STABLE_TARGET_IDS_VERSION:
+            self.sereto_version = STABLE_TARGET_IDS_VERSION.model_copy(deep=True)
+        return self
 
     @classmethod
     @validate_call

@@ -109,13 +109,17 @@ def edit_config(
         except ValidationError:
             editor_text = original_text
         else:
-            raw_version_configs = json.loads(original_text)["version_configs"].values()
+            # Current configuration is valid
+            original_config = json.loads(original_text)
             missing_target_ids = any(
                 "id" not in target
-                for version_config in raw_version_configs
+                for version_config in original_config["version_configs"].values()
                 for target in version_config.get("targets", [])
             )
-            editor_text = current_config.model_dump_json(indent=2) if missing_target_ids else original_text
+            needs_normalization = missing_target_ids or original_config["sereto_version"] != str(
+                current_config.sereto_version
+            )
+            editor_text = current_config.model_dump_json(indent=2) if needs_normalization else original_text
 
         edited = click.edit(text=editor_text, extension=".json")
         if edited is not None:
