@@ -11,7 +11,7 @@
 ├── outputs/
 ├── pdf/
 ├── pictures/
-├── target_<category>_<name>/
+├── target_<target_id>[_<version>]/
 │   ├── findings/
 │   │   └── <finding_name>.md.j2
 │   └── findings.toml
@@ -48,9 +48,35 @@ Directory for the final PDF reports.
 
 Directory for images and screenshots used in the report.
 
-## `target_<category>_<name>`
+## `target_<target_id>[_<version>]`
 
-Directories for a individual targets.
+Directories for individual targets. The directory name combines the `target_`
+prefix, the target's `id`, and the project version. IDs can be supplied by the user or generated automatically.
+IDs are unique within each configuration version, compared case-insensitively so
+that directories do not collide on case-insensitive filesystems. IDs cannot
+consist only of digits, because numeric target selectors refer to target indexes.
+Renaming a target does not change its ID or rename its directory. Retests preserve IDs
+and copy files into separate version-suffixed directories.
+
+The directory name is exposed as `target.directory_name` and is also used for
+target-specific build paths and generated layout filenames, so customized
+layouts remain in use after a display-name change.
+Use `target.data.id` for selection within a version and `target.data.name` for
+display labels.
+
+Templates that previously used `target.uname` for paths should use
+`target.directory_name` instead. `target.data.uname` returns `target_<id>`
+without a version suffix (for example, `target_dast_portal`).
+Use `target.data.id` for target selection or `target.directory_name` for the
+actual directory name, including any version suffix. Both `uname` properties
+are kept for temporary compatibility and will be removed in a future release.
+
+Legacy directories keep their existing names. The portion between the target_ prefix and any version suffix becomes the target’s ID — for example, target_dast_portal_v2.0 yields ID dast_portal.
+
+SeReTo checks for legacy name-based directories only when `config.json` records
+a `sereto_version` below `0.11.0`. After legacy directory adoption and config
+validation succeed, SeReTo updates the version in memory. The next save writes
+that version and the adopted IDs together.
 
 ### `findings`
 

@@ -109,7 +109,7 @@ def test_from_str_rejects_semver_objects(model):
 
 def test_config_version_keys_survive_save_and_load(tmp_path):
     model = ConfigModel(
-        sereto_version=SeretoVersion.from_str("0.9.0"),
+        sereto_version=SeretoVersion.from_str("0.11.0"),
         version_configs={
             ProjectVersion.from_str(version): VersionConfigModel(
                 id="PRJ", name="Project", version_description="Initial"
@@ -120,7 +120,7 @@ def test_config_version_keys_survive_save_and_load(tmp_path):
     path = tmp_path / "config.json"
     path.write_text(model.model_dump_json(), encoding="utf-8")
     data = json.loads(path.read_text(encoding="utf-8"))
-    assert data["sereto_version"] == "0.9.0"
+    assert data["sereto_version"] == "0.11.0"
     assert list(data["version_configs"]) == ["v1.0", "v2.0"]
     restored = ConfigModel.load_from(path)
     assert restored == model

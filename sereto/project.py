@@ -4,13 +4,14 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Self, TypeVar
 
-from pydantic import DirectoryPath, validate_call
+from pydantic import DirectoryPath, ValidationError, validate_call
 from typing_extensions import ParamSpec
 
 from sereto.config import Config, VersionConfig
 from sereto.enums import Risk, TargetExposure
 from sereto.exceptions import SeretoPathError, SeretoValueError
 from sereto.logging import logger
+from sereto.models.config import ConfigModel, validate_target_ids_unchanged
 from sereto.models.person import Person
 from sereto.models.settings import Settings
 from sereto.models.version import ProjectVersion, SeretoVersion
@@ -66,6 +67,34 @@ class Project:
             Exception: If loading fails. The previously cached configuration is kept intact.
         """
         self._config = self._load_config()
+
+    def replace_config(self, edited: str, current_config: ConfigModel | None = None) -> None:
+        """Validate and save edited JSON without loading the previous config."""
+        # Validate the edited JSON data
+        try:
+            model = ConfigModel.model_validate_json(edited, context={"project_path": self.path})
+        except ValidationError as exc:
+            raise SeretoValueError(f"invalid config\n\n{exc}") from exc
+        # Validate current config if available
+        if current_config is None and self.config_path.exists():
+            try:
+                current_config = ConfigModel.model_validate_json(
+                    self.config_path.read_bytes(), context={"project_path": self.path}
+                )
+            except ValidationError:
+                logger.warning("Replacing an invalid config; target ID changes cannot be checked.")
+        # Validate target IDs against each other
+        if current_config is not None:
+            validate_target_ids_unchanged(current_config, model, self.path)
+
+        config = Config.from_model(
+            model,
+            path=self.config_path,
+            templates=self.settings.templates_path,
+            risk_due_dates=self.settings.risk_due_dates,
+        )
+        config.save()
+        self._config = config
 
     @validate_call
     def ensure_dir(self, relative_path: str | Path) -> Path:
@@ -218,7 +247,7 @@ def init_build_dir(
     else:  # pragma: no cover - guaranteed by the check above
         raise SeretoValueError("either 'version_config' or 'target' must be specified")
     for target in targets:
-        project.ensure_dir(f".build/{target.uname}")
+        project.ensure_dir(f".build/{target.directory_name}")
 
 
 @validate_call
@@ -236,7 +265,7 @@ def project_create_missing(project: Project, version_config: VersionConfig) -> N
 
     for target in version_config.targets:
         # Generate risks plot for the target
-        risks_plot(risks=target.findings.risks, path=project.path / ".build" / target.uname / "risks.png")
+        risks_plot(risks=target.findings.risks, path=project.path / ".build" / target.directory_name / "risks.png")
 
 
 @validate_call
