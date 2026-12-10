@@ -31,6 +31,7 @@ from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, ScrollableContainer, Vertical
+from textual.errors import NoWidget
 from textual.message import Message
 from textual.reactive import reactive
 from textual.screen import ModalScreen, Screen
@@ -1289,15 +1290,25 @@ class ConfigScreen(_PoppableScreen):
             self.show_person_detail(row.record)
 
     def select_record(self, row: Horizontal) -> None:
-        self.query(".target-row.selected, .date-row.selected, .person-row.selected").remove_class("selected")
+        self.clear_record_selection()
         row.add_class("selected")
         self._selected_record_row = row
 
-    @on(TabbedContent.TabActivated, "#config-tabs")
-    def handle_tab_activated(self) -> None:
+    def clear_record_selection(self) -> None:
         self.query(".target-row.selected, .date-row.selected, .person-row.selected").remove_class("selected")
         self._selected_record_row = None
         self.refresh_bindings()
+
+    def on_draggable_widget_drag_started(self, event: DraggableWidget.DragStarted) -> None:
+        # Avoid the selected style clashing with the dragging style; the row is re-selected on drop
+        self.clear_record_selection()
+
+    def on_draggable_widget_dropped(self, event: DraggableWidget.Dropped) -> None:
+        self.select_record(event.draggable)
+
+    @on(TabbedContent.TabActivated, "#config-tabs")
+    def handle_tab_activated(self) -> None:
+        self.clear_record_selection()
 
     def show_target_detail(self, target: Target) -> None:
         title = f"{target.data.category.upper()}  {target.data.name}"
@@ -1775,7 +1786,90 @@ class _ButtonHitArea(Horizontal):
             self.post_message(Button.Pressed(self._button))
 
 
-class _DateRow(Horizontal):
+class DraggableWidget(Horizontal):
+    """Row that can be reordered among its siblings by dragging it with the mouse."""
+
+    DEFAULT_CSS = """
+    DraggableWidget { height: auto; }
+    DraggableWidget.-dragging { background: #6b6b6b; color: #1a1a1a; outline: tall $accent; text-style: bold; }
+    .-drag-active > DraggableWidget:hover { background: transparent; }
+    .-drag-active > DraggableWidget.-dragging { background: #6b6b6b; }
+    """
+
+    dragging: bool = False
+    # Presses on these (e.g. row action buttons) must not start a drag, otherwise the mouse capture steals their click
+    NO_DRAG_WIDGETS: tuple[type[Widget], ...] = (Button, _ButtonHitArea)
+
+    class DragStarted(Message):
+        """Posted when the mouse is pressed on a draggable widget."""
+
+    class Dropped(Message):
+        """Posted when the mouse is released on a draggable widget (after a drag or a plain click)."""
+
+        def __init__(self, draggable: DraggableWidget) -> None:
+            super().__init__()
+            self.draggable = draggable
+
+    def _set_drag_state(self, dragging: bool) -> None:
+        self.dragging = dragging
+        self.set_class(dragging, "-dragging")
+        # Lets CSS suppress the hover highlight on sibling rows while a drag is in progress
+        if isinstance(self.parent, Widget):
+            self.parent.set_class(dragging, "-drag-active")
+
+    def _is_drag_handle(self, event: events.MouseDown) -> bool:
+        # `event.widget` is unset for events bubbled from the terminal driver, so look up the widget under the pointer
+        try:
+            node: Widget | None = self.screen.get_widget_at(*event.screen_offset)[0]
+        except NoWidget:
+            return False
+        while node is not None and node is not self:
+            if isinstance(node, self.NO_DRAG_WIDGETS):
+                return False
+            node = node.parent if isinstance(node.parent, Widget) else None
+        return True
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        """Handle mouse down event for drag and drop."""
+        if not self._is_drag_handle(event):
+            return
+        # Redirect upcoming mouse events to the draggable widget
+        self.capture_mouse()
+        self._set_drag_state(True)
+        self.post_message(self.DragStarted())
+
+    def on_mouse_up(self, event: events.MouseUp) -> None:
+        """Handle mouse up event for drag and drop."""
+        # Detach the mouse events from the widget
+        self.release_mouse()
+        was_dragging = self.dragging
+        self._set_drag_state(False)
+        if was_dragging:
+            self.post_message(self.Dropped(self))
+
+    def on_mouse_release(self, event: events.MouseRelease) -> None:
+        """Clear the drag state if the mouse capture is lost without a mouse up."""
+        self._set_drag_state(False)
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        """Handle mouse move event for drag and drop."""
+        parent = self.parent
+        if not self.dragging or not isinstance(parent, Widget):
+            return
+        y = event.screen_y
+        for sibling in self.siblings:
+            # The siblings are aligned vertically, so only the y coordinate needs to be checked
+            if sibling.region.y <= y < sibling.region.bottom:
+                if y < sibling.region.y + sibling.region.height // 2:
+                    # Upper half of the sibling's region hit - move above
+                    parent.move_child(self, before=sibling)
+                else:
+                    # Lower half of the sibling's region hit - move below
+                    parent.move_child(self, after=sibling)
+                return
+
+
+class _DateRow(DraggableWidget):
     """Single row in the dates table: type, start date, end date + Edit/Remove buttons."""
 
     def __init__(self, date: Date, index: int) -> None:
@@ -1838,7 +1932,7 @@ class _DateRow(Horizontal):
         self.screen.select_record(self)
 
 
-class _TargetRow(Horizontal):
+class _TargetRow(DraggableWidget):
     """Single row in the targets table: category, name + Edit/Remove buttons."""
 
     def __init__(self, target: Target, index: int) -> None:
@@ -1896,7 +1990,7 @@ class _TargetRow(Horizontal):
             self.screen.view_record(self)
 
 
-class _PersonRow(Horizontal):
+class _PersonRow(DraggableWidget):
     """Single row in the people table: type, name + Edit/Remove buttons."""
 
     def __init__(self, person: Person, index: int) -> None:
