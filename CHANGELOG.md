@@ -7,10 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Reorder of config items (targets, dates, people) or target's finding groups in the TUI by drag and drop; the new order is saved to the corresponding configuration file (`config.json` or `findings.toml`).
+
 ### Changed
 
 - Enforce Ruff security (flake8-bandit) rules and lint the test suite. Align the Ruff version across Tox, pre-commit, and the `dev` extra.
 - Rewrite `AGENTS.md` into a concise guide for coding agents, with verification commands and security rules.
+- Show TUI dates and people in configuration order instead of sorting them.
+- Prevent saving a date in the TUI when another date of the same type already exists.
 
 ## [0.10.0] - 2026-11-20
 

@@ -243,9 +243,30 @@ ProjectBrowserScreen {
         height: auto;
         margin: 1 0 0 0;
     }
+    .browser-findings-list,
+    .browser-finding-row,
     .browser-finding-item {
         width: 1fr;
         height: auto;
+    }
+    .browser-finding-row:hover {
+        background: #303030;
+    }
+    /* Row being dragged - a tall outline would cover the text of the single-line row */
+    .browser-finding-row.-dragging {
+        background: #404040;
+        outline: none;
+        text-style: bold;
+    }
+    .browser-finding-row.-dragging > * {
+        color: $text;
+    }
+    /* While a row is dragged, don't hover-highlight the other rows */
+    .-drag-active > .browser-finding-row:hover {
+        background: transparent;
+    }
+    .-drag-active > .browser-finding-row.-dragging {
+        background: #404040;
     }
 }
 
@@ -486,6 +507,37 @@ ConfigScreen {
     .date-row.selected,
     .person-row.selected {
         background: $foreground 20%;
+    }
+    /* Row being dragged (mouse held down) - must come after :hover / .selected to win */
+    .target-row.-dragging,
+    .date-row.-dragging,
+    .person-row.-dragging {
+        background: #404040;
+        color: $text;
+        outline: tall $accent;
+        text-style: bold;
+    }
+    /* Light text on the dark dragged row (overrides e.g. $text-muted on the cells) */
+    .target-row.-dragging > *,
+    .date-row.-dragging > *,
+    .person-row.-dragging > * {
+        color: $text;
+    }
+    /* While a row is dragged, don't hover-highlight the other rows */
+    .-drag-active > .target-row:hover,
+    .-drag-active > .date-row:hover,
+    .-drag-active > .person-row:hover {
+        background: transparent;
+    }
+    .-drag-active > .target-row.selected:hover,
+    .-drag-active > .date-row.selected:hover,
+    .-drag-active > .person-row.selected:hover {
+        background: $foreground 20%;
+    }
+    .-drag-active > .target-row.-dragging,
+    .-drag-active > .date-row.-dragging,
+    .-drag-active > .person-row.-dragging {
+        background: #404040;
     }
     .target-category {
         width: 18;

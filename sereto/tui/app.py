@@ -19,7 +19,7 @@ import traceback
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar, Literal, cast
+from typing import Any, ClassVar, Literal, cast, override
 
 import click
 from pydantic import TypeAdapter, ValidationError
@@ -31,6 +31,7 @@ from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, ScrollableContainer, Vertical
+from textual.errors import NoWidget
 from textual.message import Message
 from textual.reactive import reactive
 from textual.screen import ModalScreen, Screen
@@ -56,6 +57,7 @@ from textual.widgets import (
 from sereto.config import VersionConfig
 from sereto.enums import Environment, Risk, TargetExposure
 from sereto.exceptions import SeretoPathError, SeretoValueError
+from sereto.finding import FindingGroup, Findings
 from sereto.models.config import ConfigModel
 from sereto.models.date import TYPES_WITH_ALLOWED_RANGE, Date, DateRange, DateType, SeretoDate
 from sereto.models.locator import get_locator_types
@@ -1130,12 +1132,16 @@ class ConfigScreen(_PoppableScreen):
         selected_key = None
         if isinstance(selected, (_TargetRow, _DateRow, _PersonRow)) and not version_changed:
             selected_key = selected.record_key
-        self._selected_record_row = None
+        self.clear_record_selection()
         self._refresh_targets()
         self._refresh_dates()
         self._refresh_people()
-        if selected_key is not None:
-            for row in self._record_rows.get(self._active_tab, []):
+        rows = self._record_rows.get(self._active_tab, [])
+        if selected in rows and not version_changed:
+            # The list was unchanged, so its rows (including the selected one) were kept
+            self.select_record(selected)
+        elif selected_key is not None:
+            for row in rows:
                 if isinstance(row, (_TargetRow, _DateRow, _PersonRow)) and row.record_key == selected_key:
                     self.select_record(row)
                     break
@@ -1289,15 +1295,75 @@ class ConfigScreen(_PoppableScreen):
             self.show_person_detail(row.record)
 
     def select_record(self, row: Horizontal) -> None:
-        self.query(".target-row.selected, .date-row.selected, .person-row.selected").remove_class("selected")
+        self.clear_record_selection()
         row.add_class("selected")
         self._selected_record_row = row
 
-    @on(TabbedContent.TabActivated, "#config-tabs")
-    def handle_tab_activated(self) -> None:
+    def clear_record_selection(self) -> None:
         self.query(".target-row.selected, .date-row.selected, .person-row.selected").remove_class("selected")
         self._selected_record_row = None
         self.refresh_bindings()
+
+    def on_draggable_widget_drag_started(self, event: DraggableWidget.DragStarted) -> None:
+        # Avoid the selected style clashing with the dragging style; the row is re-selected on drop
+        self.clear_record_selection()
+
+    def on_draggable_widget_dropped(self, event: DraggableWidget.Dropped) -> None:
+        self.select_record(event.draggable)
+        if isinstance(event.draggable, (_TargetRow, _DateRow, _PersonRow)):
+            self._save_order(event.draggable)
+
+    def _save_order(self, moved: _TargetRow | _DateRow | _PersonRow) -> None:
+        """Persist the displayed order of *moved*'s list (after a drag and drop) to the configuration."""
+        container = moved.parent
+        if not isinstance(container, Widget):
+            return
+        rows = [row for row in container.children if isinstance(row, type(moved))]
+        vc = self._active_vc
+        kind: Literal["target", "date", "person"]
+        records: list[TargetModel] | list[Date] | list[Person]
+        refresh: Callable[[], None]
+        match moved:
+            case _TargetRow():
+                kind, records = "target", [t.data for t in vc.targets]
+                refresh, tab = self._refresh_targets, "tab-targets"
+            case _DateRow():
+                kind, records, refresh, tab = "date", vc.dates, self._refresh_dates, "tab-dates"
+            case _PersonRow():
+                kind, records, refresh, tab = "person", vc.people, self._refresh_people, "tab-people"
+
+        # Rows carry the (1-based) config index of their record; make sure they still describe the current list
+        if len(rows) != len(records) or any(
+            not 1 <= row.index <= len(records) or records[row.index - 1] != _displayed_record(row) for row in rows
+        ):
+            self.notify(
+                f"The {kind} list was changed outside of the TUI in the meantime. Nothing was changed.",
+                title="Records changed",
+                severity="warning",
+                timeout=5,
+            )
+            refresh()
+            return
+
+        order = [row.index - 1 for row in rows]
+        if order == sorted(order):
+            # No real change in order
+            return
+        try:
+            vc.reorder_data(kind, order)
+            self.app.project.config.save()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        except Exception as exc:
+            self._save_failed(exc, f"Failed to save {kind} order")
+            return
+
+        # The rows are already in the new order; only their config indexes and the navigation order are stale
+        for new_index, row in enumerate(rows, start=1):
+            row.index = new_index
+        self._record_rows[tab] = list(rows)
+
+    @on(TabbedContent.TabActivated, "#config-tabs")
+    def handle_tab_activated(self) -> None:
+        self.clear_record_selection()
 
     def show_target_detail(self, target: Target) -> None:
         title = f"{target.data.category.upper()}  {target.data.name}"
@@ -1320,7 +1386,17 @@ class ConfigScreen(_PoppableScreen):
         self.app.push_screen(RecordDetailScreen(title=title, details=details))
 
     # ── List refresh ───────────────────────────────────────────────────────────
+    # A save in the TUI is followed by a reload (the watcher sees the written file); rebuilding unchanged rows would
+    # make the list flash, so the rows are only rebuilt if they do not already show the records in this order.
+    def _shows(self, tab: str, records: list[TargetModel] | list[Date] | list[Person]) -> bool:
+        rows = self._record_rows.get(tab)
+        return rows is not None and [
+            _displayed_record(row) for row in rows if isinstance(row, (_TargetRow, _DateRow, _PersonRow))
+        ] == list(records)
+
     def _refresh_targets(self) -> None:
+        if self._shows("tab-targets", [t.data for t in self._active_vc.targets]):
+            return
         container = self.query_one("#targets-list", Vertical)
         container.remove_children()
         rows: list[Horizontal] = []
@@ -1330,35 +1406,26 @@ class ConfigScreen(_PoppableScreen):
             container.mount(row)
         self._record_rows["tab-targets"] = rows
 
-    def sort_key(self, d: Date) -> tuple[SeretoDate, SeretoDate]:
-        if isinstance(d.date, DateRange):
-            return (d.date.start, d.date.end)
-        else:
-            return (d.date, d.date)
-
     def _refresh_dates(self) -> None:
+        if self._shows("tab-dates", self._active_vc.dates):
+            return
         container = self.query_one("#dates-list", Vertical)
         container.remove_children()
-        # Keep each date paired with its real (1-based) index in the underlying config list,
-        # since that's what add_date/delete_date/list-item-assignment expect — the display
-        # order below is sorted and does not match it.
-        indexed_dates = list(enumerate(self._active_vc.dates, start=1))
-        sorted_dates = sorted(indexed_dates, key=lambda pair: self.sort_key(pair[1]), reverse=True)
         rows: list[Horizontal] = []
-        for index, d in sorted_dates:
+        # Rows are shown in configuration order, which the user can change by dragging them
+        for index, d in enumerate(self._active_vc.dates, start=1):
             row = _DateRow(d, index)
             rows.append(row)
             container.mount(row)
         self._record_rows["tab-dates"] = rows
 
     def _refresh_people(self) -> None:
+        if self._shows("tab-people", self._active_vc.people):
+            return
         container = self.query_one("#people-list", Vertical)
         container.remove_children()
-        # Same real-index caveat as _refresh_dates — display order is sorted by type.
-        indexed_people = list(enumerate(self._active_vc.people, start=1))
-        sorted_people = sorted(indexed_people, key=lambda pair: pair[1].type.value)
         rows: list[Horizontal] = []
-        for index, p in sorted_people:
+        for index, p in enumerate(self._active_vc.people, start=1):
             row = _PersonRow(p, index)
             rows.append(row)
             container.mount(row)
@@ -1598,6 +1665,18 @@ class ConfigScreen(_PoppableScreen):
             index = self._locate(self._active_vc.dates, original, "date")
             if index is None:
                 return
+        if any(
+            existing.type == new_date.type
+            for existing_index, existing in enumerate(self._active_vc.dates, start=1)
+            if existing_index != index
+        ):
+            self.notify(
+                f"A date of type {new_date.type.value!r} already exists.",
+                title="Failed to save date",
+                severity="error",
+                markup=False,
+            )
+            return
         try:
             if index is not None:
                 self._active_vc.dates[index - 1] = new_date
@@ -1775,7 +1854,103 @@ class _ButtonHitArea(Horizontal):
             self.post_message(Button.Pressed(self._button))
 
 
-class _DateRow(Horizontal):
+class RecordRow(Horizontal):
+    """Base class for rows representing records."""
+
+    @property
+    def record_key(self) -> tuple[str, object] | None:
+        raise NotImplementedError
+
+    @property
+    def kind(self) -> str:
+        raise NotImplementedError
+
+
+class DraggableWidget(RecordRow):
+    """Row that can be reordered among its siblings by dragging it with the mouse."""
+
+    DEFAULT_CSS = """
+    DraggableWidget { height: auto; }
+    DraggableWidget.-dragging { background: #404040; color: $text; outline: tall $accent; text-style: bold; }
+    .-drag-active > DraggableWidget:hover { background: transparent; }
+    .-drag-active > DraggableWidget.-dragging { background: #404040; }
+    """
+
+    dragging: bool = False
+    # Presses on these (e.g. row action buttons) must not start a drag, otherwise the mouse capture steals their click
+    NO_DRAG_WIDGETS: tuple[type[Widget], ...] = (Button, _ButtonHitArea)
+
+    class DragStarted(Message):
+        """Posted when the mouse is pressed on a draggable widget."""
+
+    class Dropped(Message):
+        """Posted when the mouse is released on a draggable widget (after a drag or a plain click)."""
+
+        def __init__(self, draggable: DraggableWidget) -> None:
+            super().__init__()
+            self.draggable = draggable
+
+    def _set_drag_state(self, dragging: bool) -> None:
+        self.dragging = dragging
+        self.set_class(dragging, "-dragging")
+        # Lets CSS suppress the hover highlight on sibling rows while a drag is in progress
+        if isinstance(self.parent, Widget):
+            self.parent.set_class(dragging, "-drag-active")
+
+    def _is_drag_handle(self, event: events.MouseDown) -> bool:
+        # `event.widget` is unset for events bubbled from the terminal driver, so look up the widget under the pointer
+        try:
+            node: Widget | None = self.screen.get_widget_at(*event.screen_offset)[0]
+        except NoWidget:
+            return False
+        while node is not None and node is not self:
+            if isinstance(node, self.NO_DRAG_WIDGETS):
+                return False
+            node = node.parent if isinstance(node.parent, Widget) else None
+        return True
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        """Handle mouse down event for drag and drop."""
+        if not self._is_drag_handle(event):
+            return
+        # Redirect upcoming mouse events to the draggable widget
+        self.capture_mouse()
+        self._set_drag_state(True)
+        self.post_message(self.DragStarted())
+
+    def on_mouse_up(self, event: events.MouseUp) -> None:
+        """Handle mouse up event for drag and drop."""
+        # Detach the mouse events from the widget
+        self.release_mouse()
+        was_dragging = self.dragging
+        self._set_drag_state(False)
+        if was_dragging:
+            self.post_message(self.Dropped(self))
+
+    def on_mouse_release(self, event: events.MouseRelease) -> None:
+        """Clear the drag state if the mouse capture is lost without a mouse up."""
+        self._set_drag_state(False)
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        """Handle mouse move event for drag and drop."""
+        parent = self.parent
+        if not self.dragging or not isinstance(parent, Widget):
+            return
+        y = event.screen_y
+        for sibling in self.siblings:
+            # The siblings are aligned vertically, so only the y coordinate needs to be checked
+            if sibling.region.y <= y < sibling.region.bottom:
+                # Take the sibling's place once the pointer would be over the moved row afterwards (deciding by the
+                # hit half would never move single-line rows up, and rows of different heights would flicker)
+                if sibling.region.y < self.region.y:
+                    if y < sibling.region.y + self.region.height:
+                        parent.move_child(self, before=sibling)
+                elif y >= sibling.region.bottom - self.region.height:
+                    parent.move_child(self, after=sibling)
+                return
+
+
+class _DateRow(DraggableWidget):
     """Single row in the dates table: type, start date, end date + Edit/Remove buttons."""
 
     def __init__(self, date: Date, index: int) -> None:
@@ -1787,7 +1962,12 @@ class _DateRow(Horizontal):
     def index(self) -> int:
         return self._index
 
+    @index.setter
+    def index(self, value: int) -> None:
+        self._index = value
+
     @property
+    @override
     def kind(self) -> str:
         return "date"
 
@@ -1797,6 +1977,7 @@ class _DateRow(Horizontal):
         return self._date
 
     @property
+    @override
     def record_key(self) -> tuple[str, object] | None:
         """Identifies the record within a version config, independently of its position (dates are unique by type)."""
         return (self.kind, self._date.type)
@@ -1838,7 +2019,7 @@ class _DateRow(Horizontal):
         self.screen.select_record(self)
 
 
-class _TargetRow(Horizontal):
+class _TargetRow(DraggableWidget):
     """Single row in the targets table: category, name + Edit/Remove buttons."""
 
     def __init__(self, target: Target, index: int) -> None:
@@ -1850,7 +2031,12 @@ class _TargetRow(Horizontal):
     def index(self) -> int:
         return self._index
 
+    @index.setter
+    def index(self, value: int) -> None:
+        self._index = value
+
     @property
+    @override
     def kind(self) -> str:
         return "target"
 
@@ -1860,6 +2046,7 @@ class _TargetRow(Horizontal):
         return self._target
 
     @property
+    @override
     def record_key(self) -> tuple[str, object] | None:
         """Identifies the record within a version config, independently of its position (by category and name)."""
         return (self.kind, (self._target.data.category, self._target.data.name))
@@ -1896,7 +2083,7 @@ class _TargetRow(Horizontal):
             self.screen.view_record(self)
 
 
-class _PersonRow(Horizontal):
+class _PersonRow(DraggableWidget):
     """Single row in the people table: type, name + Edit/Remove buttons."""
 
     def __init__(self, person: Person, index: int) -> None:
@@ -1908,7 +2095,12 @@ class _PersonRow(Horizontal):
     def index(self) -> int:
         return self._index
 
+    @index.setter
+    def index(self, value: int) -> None:
+        self._index = value
+
     @property
+    @override
     def kind(self) -> str:
         return "person"
 
@@ -1918,6 +2110,7 @@ class _PersonRow(Horizontal):
         return self._person
 
     @property
+    @override
     def record_key(self) -> tuple[str, object] | None:
         """Identifies the record within a version config by email; `None` if the person has no email."""
         return (self.kind, self._person.email) if self._person.email else None
@@ -1951,6 +2144,46 @@ class _PersonRow(Horizontal):
         self.screen.select_record(self)
         if event.chain == 2:
             self.screen.view_record(self)
+
+
+def _displayed_record(row: _TargetRow | _DateRow | _PersonRow) -> TargetModel | Date | Person:
+    """Return the configuration record shown by *row* (for targets, their data model)."""
+    return row.record.data if isinstance(row, _TargetRow) else row.record
+
+
+class _FindingRow(DraggableWidget):
+    """Finding group of a target in the project browser; dragging it among its siblings reorders the findings."""
+
+    def __init__(self, group: FindingGroup, findings: Findings) -> None:
+        super().__init__(classes="browser-finding-row")
+        self.group = group
+        self.findings = findings
+
+    @property
+    @override
+    def kind(self) -> str:
+        return "finding"
+
+    @property
+    @override
+    def record_key(self) -> tuple[str, object] | None:
+        return (self.kind, self.group.uname)
+
+    @staticmethod
+    def displayed(group: FindingGroup) -> tuple[str, Risk, str, int]:
+        """What a row shows of *group*; the row does not need to be rebuilt as long as this does not change."""
+        return (group.uname, group.risk, group.suggested_name, len(group.sub_findings))
+
+    def compose(self) -> ComposeResult:
+        count = len(self.group.sub_findings)
+        finding_text = Text.assemble(
+            ("  ▪ ", "dim"),
+            _risk_text(self.group.risk),
+            "  ",
+            self.group.suggested_name,
+            (f"  ({count} sub-finding{'s' if count != 1 else ''})", "dim"),
+        )
+        yield _NonSelectableStatic(finding_text, classes="browser-finding-item")
 
 
 # ── Render screen ─────────────────────────────────────────────────────────────
@@ -2468,6 +2701,10 @@ class ProjectBrowserScreen(Screen[None]):
                 self._bindings.bind(entry.binding, f"open_plugin({entry.id!r})", entry.label)
         self._version_options: list[tuple[str, str]] = []
         self._project_options: list[tuple[str, Path]] | None = None
+        # What the content panel shows (see `_populate_content_panel`)
+        self._shown_key: object = None
+        self._targets_list: Vertical | None = None
+        self._findings_lists: list[Vertical] = []
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -2691,6 +2928,7 @@ class ProjectBrowserScreen(Screen[None]):
             app.categories = sorted(c.upper() for c in project.settings.categories)
             app.selected_project_version = str(project.config.last_version)
             self._sync_version_select(project)
+            self._shown_key = None  # show the (re)activated project from scratch
             self._populate_content_panel(project)
         except Exception:
             app.current_project = None
@@ -2731,13 +2969,35 @@ class ProjectBrowserScreen(Screen[None]):
             return
         vc = project.config.at_version(version_str)
         container = self.query_one("#content-container", Vertical)
-        container.remove_children()
 
         # Calculate risk counts
         risk_counts: dict[Risk, int] = {risk: 0 for risk in Risk}
         for target in vc.targets:
             for group in target.findings.groups:
                 risk_counts[group.risk] += 1
+
+        # A reorder of findings in the TUI is followed by a reload (the watcher sees the written file); rebuilding the
+        # whole panel would make it flash, so only the finding lists which do not show the current findings are rebuilt
+        shown_key = (
+            project.path,
+            version_str,
+            risk_counts,
+            [(target.data.category.upper(), target.data.name) for target in vc.targets],
+        )
+        if (
+            shown_key == self._shown_key
+            and self._targets_list is not None
+            and self._targets_list.is_attached
+            and self._targets_list.parent is container
+        ):
+            # Only refresh the findings lists without rebuilding the whole panel
+            for findings_list, target in zip(self._findings_lists, vc.targets, strict=True):
+                self._refresh_findings_list(findings_list, target.findings)
+            return
+        # Rebuild the whole panel from scratch
+        self._shown_key = shown_key
+        self._findings_lists = []
+        container.remove_children()
 
         # Stats box row
         stats_row = Horizontal(classes="browser-stats-row")
@@ -2753,6 +3013,7 @@ class ProjectBrowserScreen(Screen[None]):
         # Targets list
         targets_list = Vertical(classes="browser-targets-list")
         container.mount(targets_list)
+        self._targets_list = targets_list
 
         if not vc.targets:
             targets_list.mount(Static("[dim]No targets. Add them via 'Config' button.[/dim]", markup=True))
@@ -2766,18 +3027,46 @@ class ProjectBrowserScreen(Screen[None]):
                 )
                 target_item = Static(target_text, classes="browser-target-item")
                 targets_list.mount(target_item)
-                # Findings under this target
-                if target.findings.groups:
-                    for group in target.findings.groups:
-                        count = len(group.sub_findings)
-                        finding_text = Text.assemble(
-                            ("  ▪ ", "dim"),
-                            _risk_text(group.risk),
-                            "  ",
-                            group.suggested_name,
-                            (f"  ({count} sub-finding{'s' if count != 1 else ''})", "dim"),
-                        )
-                        targets_list.mount(Static(finding_text, classes="browser-finding-item"))
+                # Findings under this target; drag and drop reorders them within the target
+                findings_list = Vertical(classes="browser-findings-list")
+                targets_list.mount(findings_list)
+                self._findings_lists.append(findings_list)
+                self._refresh_findings_list(findings_list, target.findings)
+
+    @staticmethod
+    def _refresh_findings_list(findings_list: Vertical, findings: Findings) -> None:
+        """Make *findings_list* show the finding groups of *findings*, rebuilding its rows only if they differ."""
+        rows = [row for row in findings_list.children if isinstance(row, _FindingRow)]
+        if [_FindingRow.displayed(row.group) for row in rows] == [_FindingRow.displayed(g) for g in findings.groups]:
+            # Point the rows to the reloaded findings, so a following reorder works with the current data
+            for row, group in zip(rows, findings.groups, strict=True):
+                row.group, row.findings = group, findings
+            return
+        # Screen and disk data differ; rebuild the findings list from scratch
+        findings_list.remove_children()
+        findings_list.mount_all(_FindingRow(group, findings) for group in findings.groups)
+
+    def on_draggable_widget_dropped(self, event: DraggableWidget.Dropped) -> None:
+        """Persist the order of a target's finding groups after one of them was dragged and dropped."""
+        row = event.draggable
+        if not isinstance(row, _FindingRow) or not isinstance(row.parent, Widget):
+            return
+        event.stop()
+        findings = row.findings
+        order = [r.group.uname for r in row.parent.children if isinstance(r, _FindingRow)]
+        if order == [g.uname for g in findings.groups]:
+            # No actual change in order
+            return
+        try:
+            findings.reorder_groups(order)
+        except Exception as exc:
+            self.notify(
+                f"Failed to save the order of findings: {escape(str(exc))}",
+                title="Reorder failed",
+                severity="error",
+                timeout=8,
+            )
+            self.refresh_content()
 
     @staticmethod
     def _error_content(title: str, detail: str) -> Text:

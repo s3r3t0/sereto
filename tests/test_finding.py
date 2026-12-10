@@ -4,10 +4,12 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+import tomlkit
 from pydantic import AnyUrl
 
 from sereto.enums import Risk
-from sereto.finding import FindingGroup, SubFinding
+from sereto.exceptions import SeretoValueError
+from sereto.finding import FindingGroup, Findings, SubFinding
 from sereto.models.locator import IpLocatorModel, LocatorModel, UrlLocatorModel
 
 
@@ -368,3 +370,65 @@ def test_subfinding_locators_ignore_description_mismatches():
     )
 
     assert group.subfinding_locators(sub) == []
+
+
+_FINDINGS_TOML = """# Header comment
+
+["Group A"]
+risk = "high"
+findings = ["a"]
+
+# Comment about group B
+["Group B"]   # inline comment
+findings = [
+  "b1",
+  "b2",
+]
+
+["Group C"]
+findings = ["c"]
+"""
+
+
+def _findings(target_dir: Path, content: str = _FINDINGS_TOML) -> Findings:
+    (target_dir / "findings.toml").write_text(content, encoding="utf-8")
+    groups = [
+        FindingGroup(
+            name=name, sub_findings=[], _target_locators=[], _finding_group_locators=[], _show_locator_types=[]
+        )
+        for name in ("Group A", "Group B", "Group C")
+    ]
+    return Findings(groups=groups, target_dir=target_dir, target_locators=[])
+
+
+def test_reorder_groups_persists_order(tmp_path: Path):
+    findings = _findings(tmp_path)
+    a, b, c = (g.uname for g in findings.groups)
+    original = tomlkit.parse(_FINDINGS_TOML).unwrap()
+
+    findings.reorder_groups([c, b, a])
+
+    assert [g.name for g in findings.groups] == ["Group C", "Group B", "Group A"]
+    reordered = tomlkit.parse((tmp_path / "findings.toml").read_text(encoding="utf-8")).unwrap()
+    assert list(reordered) == ["Group C", "Group B", "Group A"]
+    assert reordered == original
+
+
+@pytest.mark.parametrize("order", [["finding_group_group_a"], ["finding_group_group_a"] * 3])
+def test_reorder_groups_rejects_incomplete_order(tmp_path: Path, order: list[str]):
+    findings = _findings(tmp_path)
+
+    with pytest.raises(SeretoValueError):
+        findings.reorder_groups(order)
+    assert (tmp_path / "findings.toml").read_text(encoding="utf-8") == _FINDINGS_TOML
+
+
+def test_reorder_groups_rejects_file_changed_on_disk(tmp_path: Path):
+    content = _FINDINGS_TOML.replace("Group C", "Group D")
+    findings = _findings(tmp_path, content)
+    a, b, c = (g.uname for g in findings.groups)
+
+    with pytest.raises(SeretoValueError):
+        findings.reorder_groups([c, b, a])
+    assert (tmp_path / "findings.toml").read_text(encoding="utf-8") == content
+    assert [g.name for g in findings.groups] == ["Group A", "Group B", "Group C"]
