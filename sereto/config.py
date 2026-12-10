@@ -18,6 +18,13 @@ from sereto.risk import Risks
 from sereto.target import Target
 
 
+def _reorder_in_place[T](items: list[T], order: list[int]) -> None:
+    """Rearrange *items* so that `order[i]` is the old index of the item now at position i."""
+    if sorted(order) != list(range(len(items))):
+        raise SeretoValueError("order must be a permutation of existing indices")
+    items[:] = [items[i] for i in order]
+
+
 @dataclass
 class VersionConfig:
     version: ProjectVersion
@@ -430,6 +437,22 @@ class VersionConfig:
         # Delete the person
         del self.people[index]
 
+        return self
+
+    @validate_call
+    def reorder_data(self, kind: Literal["target", "date", "person"], order: list[int]) -> Self:
+        """Reorder items of the given kind. `order[i]` is the old index of the item now at position i.
+
+        Raises:
+            SeretoValueError: If `order` is not a permutation of the existing indices.
+        """
+        match kind:
+            case "target":
+                _reorder_in_place(self.targets, order)
+            case "date":
+                _reorder_in_place(self.dates, order)
+            case "person":
+                _reorder_in_place(self.people, order)
         return self
 
     @property

@@ -19,7 +19,7 @@ import traceback
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar, Literal, cast
+from typing import Any, ClassVar, Literal, cast, override
 
 import click
 from pydantic import TypeAdapter, ValidationError
@@ -1131,12 +1131,16 @@ class ConfigScreen(_PoppableScreen):
         selected_key = None
         if isinstance(selected, (_TargetRow, _DateRow, _PersonRow)) and not version_changed:
             selected_key = selected.record_key
-        self._selected_record_row = None
+        self.clear_record_selection()
         self._refresh_targets()
         self._refresh_dates()
         self._refresh_people()
-        if selected_key is not None:
-            for row in self._record_rows.get(self._active_tab, []):
+        rows = self._record_rows.get(self._active_tab, [])
+        if selected in rows and not version_changed:
+            # The list was unchanged, so its rows (including the selected one) were kept
+            self.select_record(selected)
+        elif selected_key is not None:
+            for row in rows:
                 if isinstance(row, (_TargetRow, _DateRow, _PersonRow)) and row.record_key == selected_key:
                     self.select_record(row)
                     break
@@ -1305,6 +1309,56 @@ class ConfigScreen(_PoppableScreen):
 
     def on_draggable_widget_dropped(self, event: DraggableWidget.Dropped) -> None:
         self.select_record(event.draggable)
+        if isinstance(event.draggable, (_TargetRow, _DateRow, _PersonRow)):
+            self._save_order(event.draggable)
+
+    def _save_order(self, moved: _TargetRow | _DateRow | _PersonRow) -> None:
+        """Persist the displayed order of *moved*'s list (after a drag and drop) to the configuration."""
+        container = moved.parent
+        if not isinstance(container, Widget):
+            return
+        rows = [row for row in container.children if isinstance(row, type(moved))]
+        vc = self._active_vc
+        kind: Literal["target", "date", "person"]
+        records: list[TargetModel] | list[Date] | list[Person]
+        refresh: Callable[[], None]
+        match moved:
+            case _TargetRow():
+                kind, records = "target", [t.data for t in vc.targets]
+                refresh, tab = self._refresh_targets, "tab-targets"
+            case _DateRow():
+                kind, records, refresh, tab = "date", vc.dates, self._refresh_dates, "tab-dates"
+            case _PersonRow():
+                kind, records, refresh, tab = "person", vc.people, self._refresh_people, "tab-people"
+
+        # Rows carry the (1-based) config index of their record; make sure they still describe the current list
+        if len(rows) != len(records) or any(
+            not 1 <= row.index <= len(records) or records[row.index - 1] != _displayed_record(row) for row in rows
+        ):
+            self.notify(
+                f"The {kind} list was changed outside of the TUI in the meantime. Nothing was changed.",
+                title="Records changed",
+                severity="warning",
+                timeout=5,
+            )
+            refresh()
+            return
+
+        order = [row.index - 1 for row in rows]
+        if order == sorted(order):
+            # No real change in order
+            return
+        try:
+            vc.reorder_data(kind, order)
+            self.app.project.config.save()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        except Exception as exc:
+            self._save_failed(exc, f"Failed to save {kind} order")
+            return
+
+        # The rows are already in the new order; only their config indexes and the navigation order are stale
+        for new_index, row in enumerate(rows, start=1):
+            row.index = new_index
+        self._record_rows[tab] = list(rows)
 
     @on(TabbedContent.TabActivated, "#config-tabs")
     def handle_tab_activated(self) -> None:
@@ -1331,7 +1385,17 @@ class ConfigScreen(_PoppableScreen):
         self.app.push_screen(RecordDetailScreen(title=title, details=details))
 
     # ── List refresh ───────────────────────────────────────────────────────────
+    # A save in the TUI is followed by a reload (the watcher sees the written file); rebuilding unchanged rows would
+    # make the list flash, so the rows are only rebuilt if they do not already show the records in this order.
+    def _shows(self, tab: str, records: list[TargetModel] | list[Date] | list[Person]) -> bool:
+        rows = self._record_rows.get(tab)
+        return rows is not None and [
+            _displayed_record(row) for row in rows if isinstance(row, (_TargetRow, _DateRow, _PersonRow))
+        ] == list(records)
+
     def _refresh_targets(self) -> None:
+        if self._shows("tab-targets", [t.data for t in self._active_vc.targets]):
+            return
         container = self.query_one("#targets-list", Vertical)
         container.remove_children()
         rows: list[Horizontal] = []
@@ -1341,35 +1405,26 @@ class ConfigScreen(_PoppableScreen):
             container.mount(row)
         self._record_rows["tab-targets"] = rows
 
-    def sort_key(self, d: Date) -> tuple[SeretoDate, SeretoDate]:
-        if isinstance(d.date, DateRange):
-            return (d.date.start, d.date.end)
-        else:
-            return (d.date, d.date)
-
     def _refresh_dates(self) -> None:
+        if self._shows("tab-dates", self._active_vc.dates):
+            return
         container = self.query_one("#dates-list", Vertical)
         container.remove_children()
-        # Keep each date paired with its real (1-based) index in the underlying config list,
-        # since that's what add_date/delete_date/list-item-assignment expect — the display
-        # order below is sorted and does not match it.
-        indexed_dates = list(enumerate(self._active_vc.dates, start=1))
-        sorted_dates = sorted(indexed_dates, key=lambda pair: self.sort_key(pair[1]), reverse=True)
         rows: list[Horizontal] = []
-        for index, d in sorted_dates:
+        # Rows are shown in configuration order, which the user can change by dragging them
+        for index, d in enumerate(self._active_vc.dates, start=1):
             row = _DateRow(d, index)
             rows.append(row)
             container.mount(row)
         self._record_rows["tab-dates"] = rows
 
     def _refresh_people(self) -> None:
+        if self._shows("tab-people", self._active_vc.people):
+            return
         container = self.query_one("#people-list", Vertical)
         container.remove_children()
-        # Same real-index caveat as _refresh_dates — display order is sorted by type.
-        indexed_people = list(enumerate(self._active_vc.people, start=1))
-        sorted_people = sorted(indexed_people, key=lambda pair: pair[1].type.value)
         rows: list[Horizontal] = []
-        for index, p in sorted_people:
+        for index, p in enumerate(self._active_vc.people, start=1):
             row = _PersonRow(p, index)
             rows.append(row)
             container.mount(row)
@@ -1609,6 +1664,18 @@ class ConfigScreen(_PoppableScreen):
             index = self._locate(self._active_vc.dates, original, "date")
             if index is None:
                 return
+        if any(
+            existing.type == new_date.type
+            for existing_index, existing in enumerate(self._active_vc.dates, start=1)
+            if existing_index != index
+        ):
+            self.notify(
+                f"A date of type {new_date.type.value!r} already exists.",
+                title="Failed to save date",
+                severity="error",
+                markup=False,
+            )
+            return
         try:
             if index is not None:
                 self._active_vc.dates[index - 1] = new_date
@@ -1786,7 +1853,19 @@ class _ButtonHitArea(Horizontal):
             self.post_message(Button.Pressed(self._button))
 
 
-class DraggableWidget(Horizontal):
+class RecordRow(Horizontal):
+    """Base class for rows representing records."""
+
+    @property
+    def record_key(self) -> tuple[str, object] | None:
+        raise NotImplementedError
+
+    @property
+    def kind(self) -> str:
+        raise NotImplementedError
+
+
+class DraggableWidget(RecordRow):
     """Row that can be reordered among its siblings by dragging it with the mouse."""
 
     DEFAULT_CSS = """
@@ -1881,7 +1960,12 @@ class _DateRow(DraggableWidget):
     def index(self) -> int:
         return self._index
 
+    @index.setter
+    def index(self, value: int) -> None:
+        self._index = value
+
     @property
+    @override
     def kind(self) -> str:
         return "date"
 
@@ -1891,6 +1975,7 @@ class _DateRow(DraggableWidget):
         return self._date
 
     @property
+    @override
     def record_key(self) -> tuple[str, object] | None:
         """Identifies the record within a version config, independently of its position (dates are unique by type)."""
         return (self.kind, self._date.type)
@@ -1944,7 +2029,12 @@ class _TargetRow(DraggableWidget):
     def index(self) -> int:
         return self._index
 
+    @index.setter
+    def index(self, value: int) -> None:
+        self._index = value
+
     @property
+    @override
     def kind(self) -> str:
         return "target"
 
@@ -1954,6 +2044,7 @@ class _TargetRow(DraggableWidget):
         return self._target
 
     @property
+    @override
     def record_key(self) -> tuple[str, object] | None:
         """Identifies the record within a version config, independently of its position (by category and name)."""
         return (self.kind, (self._target.data.category, self._target.data.name))
@@ -2002,7 +2093,12 @@ class _PersonRow(DraggableWidget):
     def index(self) -> int:
         return self._index
 
+    @index.setter
+    def index(self, value: int) -> None:
+        self._index = value
+
     @property
+    @override
     def kind(self) -> str:
         return "person"
 
@@ -2012,6 +2108,7 @@ class _PersonRow(DraggableWidget):
         return self._person
 
     @property
+    @override
     def record_key(self) -> tuple[str, object] | None:
         """Identifies the record within a version config by email; `None` if the person has no email."""
         return (self.kind, self._person.email) if self._person.email else None
@@ -2045,6 +2142,11 @@ class _PersonRow(DraggableWidget):
         self.screen.select_record(self)
         if event.chain == 2:
             self.screen.view_record(self)
+
+
+def _displayed_record(row: _TargetRow | _DateRow | _PersonRow) -> TargetModel | Date | Person:
+    """Return the configuration record shown by *row* (for targets, their data model)."""
+    return row.record.data if isinstance(row, _TargetRow) else row.record
 
 
 # ── Render screen ─────────────────────────────────────────────────────────────
