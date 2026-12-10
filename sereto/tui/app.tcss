@@ -243,9 +243,30 @@ ProjectBrowserScreen {
         height: auto;
         margin: 1 0 0 0;
     }
+    .browser-findings-list,
+    .browser-finding-row,
     .browser-finding-item {
         width: 1fr;
         height: auto;
+    }
+    .browser-finding-row:hover {
+        background: #303030;
+    }
+    /* Row being dragged - a tall outline would cover the text of the single-line row */
+    .browser-finding-row.-dragging {
+        background: #404040;
+        outline: none;
+        text-style: bold;
+    }
+    .browser-finding-row.-dragging > * {
+        color: $text;
+    }
+    /* While a row is dragged, don't hover-highlight the other rows */
+    .-drag-active > .browser-finding-row:hover {
+        background: transparent;
+    }
+    .-drag-active > .browser-finding-row.-dragging {
+        background: #404040;
     }
 }
 
@@ -491,16 +512,16 @@ ConfigScreen {
     .target-row.-dragging,
     .date-row.-dragging,
     .person-row.-dragging {
-        background: #6b6b6b;
-        color: #1a1a1a;
+        background: #404040;
+        color: $text;
         outline: tall $accent;
         text-style: bold;
     }
-    /* Dark text on the near-white dragged row (overrides e.g. $text-muted on the cells) */
+    /* Light text on the dark dragged row (overrides e.g. $text-muted on the cells) */
     .target-row.-dragging > *,
     .date-row.-dragging > *,
     .person-row.-dragging > * {
-        color: #1a1a1a;
+        color: $text;
     }
     /* While a row is dragged, don't hover-highlight the other rows */
     .-drag-active > .target-row:hover,
@@ -516,7 +537,7 @@ ConfigScreen {
     .-drag-active > .target-row.-dragging,
     .-drag-active > .date-row.-dragging,
     .-drag-active > .person-row.-dragging {
-        background: #6b6b6b;
+        background: #404040;
     }
     .target-category {
         width: 18;

@@ -1828,3 +1828,20 @@ def test_sow_name_sequential_minor_versions():
 
 
 # ------------------- end VersionConfig.sow_name property tests -------------------
+
+
+# ------------------- VersionConfig.reorder_data tests -------------------
+
+
+def test_reorder_data_applies_permutation():
+    vc = _make_vc_with_targets([("dast", "a"), ("sast", "b"), ("mobile", "c")])
+    vc.reorder_data("target", [2, 0, 1])
+    assert _target_names(vc.targets) == ["c", "a", "b"]
+
+
+@pytest.mark.parametrize("order", [[0, 1], [0, 0, 1], [0, 1, 3]])
+def test_reorder_data_rejects_non_permutation(order):
+    vc = _make_vc_with_targets([("dast", "a"), ("sast", "b"), ("mobile", "c")])
+    with pytest.raises(SeretoValueError):
+        vc.reorder_data("target", order)
+    assert _target_names(vc.targets) == ["a", "b", "c"]

@@ -57,6 +57,7 @@ from textual.widgets import (
 from sereto.config import VersionConfig
 from sereto.enums import Environment, Risk, TargetExposure
 from sereto.exceptions import SeretoPathError, SeretoValueError
+from sereto.finding import FindingGroup, Findings
 from sereto.models.config import ConfigModel
 from sereto.models.date import TYPES_WITH_ALLOWED_RANGE, Date, DateRange, DateType, SeretoDate
 from sereto.models.locator import get_locator_types
@@ -1870,9 +1871,9 @@ class DraggableWidget(RecordRow):
 
     DEFAULT_CSS = """
     DraggableWidget { height: auto; }
-    DraggableWidget.-dragging { background: #6b6b6b; color: #1a1a1a; outline: tall $accent; text-style: bold; }
+    DraggableWidget.-dragging { background: #404040; color: $text; outline: tall $accent; text-style: bold; }
     .-drag-active > DraggableWidget:hover { background: transparent; }
-    .-drag-active > DraggableWidget.-dragging { background: #6b6b6b; }
+    .-drag-active > DraggableWidget.-dragging { background: #404040; }
     """
 
     dragging: bool = False
@@ -1939,11 +1940,12 @@ class DraggableWidget(RecordRow):
         for sibling in self.siblings:
             # The siblings are aligned vertically, so only the y coordinate needs to be checked
             if sibling.region.y <= y < sibling.region.bottom:
-                if y < sibling.region.y + sibling.region.height // 2:
-                    # Upper half of the sibling's region hit - move above
-                    parent.move_child(self, before=sibling)
-                else:
-                    # Lower half of the sibling's region hit - move below
+                # Take the sibling's place once the pointer would be over the moved row afterwards (deciding by the
+                # hit half would never move single-line rows up, and rows of different heights would flicker)
+                if sibling.region.y < self.region.y:
+                    if y < sibling.region.y + self.region.height:
+                        parent.move_child(self, before=sibling)
+                elif y >= sibling.region.bottom - self.region.height:
                     parent.move_child(self, after=sibling)
                 return
 
@@ -2147,6 +2149,41 @@ class _PersonRow(DraggableWidget):
 def _displayed_record(row: _TargetRow | _DateRow | _PersonRow) -> TargetModel | Date | Person:
     """Return the configuration record shown by *row* (for targets, their data model)."""
     return row.record.data if isinstance(row, _TargetRow) else row.record
+
+
+class _FindingRow(DraggableWidget):
+    """Finding group of a target in the project browser; dragging it among its siblings reorders the findings."""
+
+    def __init__(self, group: FindingGroup, findings: Findings) -> None:
+        super().__init__(classes="browser-finding-row")
+        self.group = group
+        self.findings = findings
+
+    @property
+    @override
+    def kind(self) -> str:
+        return "finding"
+
+    @property
+    @override
+    def record_key(self) -> tuple[str, object] | None:
+        return (self.kind, self.group.uname)
+
+    @staticmethod
+    def displayed(group: FindingGroup) -> tuple[str, Risk, str, int]:
+        """What a row shows of *group*; the row does not need to be rebuilt as long as this does not change."""
+        return (group.uname, group.risk, group.suggested_name, len(group.sub_findings))
+
+    def compose(self) -> ComposeResult:
+        count = len(self.group.sub_findings)
+        finding_text = Text.assemble(
+            ("  ▪ ", "dim"),
+            _risk_text(self.group.risk),
+            "  ",
+            self.group.suggested_name,
+            (f"  ({count} sub-finding{'s' if count != 1 else ''})", "dim"),
+        )
+        yield _NonSelectableStatic(finding_text, classes="browser-finding-item")
 
 
 # ── Render screen ─────────────────────────────────────────────────────────────
@@ -2664,6 +2701,10 @@ class ProjectBrowserScreen(Screen[None]):
                 self._bindings.bind(entry.binding, f"open_plugin({entry.id!r})", entry.label)
         self._version_options: list[tuple[str, str]] = []
         self._project_options: list[tuple[str, Path]] | None = None
+        # What the content panel shows (see `_populate_content_panel`)
+        self._shown_key: object = None
+        self._targets_list: Vertical | None = None
+        self._findings_lists: list[Vertical] = []
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -2887,6 +2928,7 @@ class ProjectBrowserScreen(Screen[None]):
             app.categories = sorted(c.upper() for c in project.settings.categories)
             app.selected_project_version = str(project.config.last_version)
             self._sync_version_select(project)
+            self._shown_key = None  # show the (re)activated project from scratch
             self._populate_content_panel(project)
         except Exception:
             app.current_project = None
@@ -2927,13 +2969,35 @@ class ProjectBrowserScreen(Screen[None]):
             return
         vc = project.config.at_version(version_str)
         container = self.query_one("#content-container", Vertical)
-        container.remove_children()
 
         # Calculate risk counts
         risk_counts: dict[Risk, int] = {risk: 0 for risk in Risk}
         for target in vc.targets:
             for group in target.findings.groups:
                 risk_counts[group.risk] += 1
+
+        # A reorder of findings in the TUI is followed by a reload (the watcher sees the written file); rebuilding the
+        # whole panel would make it flash, so only the finding lists which do not show the current findings are rebuilt
+        shown_key = (
+            project.path,
+            version_str,
+            risk_counts,
+            [(target.data.category.upper(), target.data.name) for target in vc.targets],
+        )
+        if (
+            shown_key == self._shown_key
+            and self._targets_list is not None
+            and self._targets_list.is_attached
+            and self._targets_list.parent is container
+        ):
+            # Only refresh the findings lists without rebuilding the whole panel
+            for findings_list, target in zip(self._findings_lists, vc.targets, strict=True):
+                self._refresh_findings_list(findings_list, target.findings)
+            return
+        # Rebuild the whole panel from scratch
+        self._shown_key = shown_key
+        self._findings_lists = []
+        container.remove_children()
 
         # Stats box row
         stats_row = Horizontal(classes="browser-stats-row")
@@ -2949,6 +3013,7 @@ class ProjectBrowserScreen(Screen[None]):
         # Targets list
         targets_list = Vertical(classes="browser-targets-list")
         container.mount(targets_list)
+        self._targets_list = targets_list
 
         if not vc.targets:
             targets_list.mount(Static("[dim]No targets. Add them via 'Config' button.[/dim]", markup=True))
@@ -2962,18 +3027,46 @@ class ProjectBrowserScreen(Screen[None]):
                 )
                 target_item = Static(target_text, classes="browser-target-item")
                 targets_list.mount(target_item)
-                # Findings under this target
-                if target.findings.groups:
-                    for group in target.findings.groups:
-                        count = len(group.sub_findings)
-                        finding_text = Text.assemble(
-                            ("  ▪ ", "dim"),
-                            _risk_text(group.risk),
-                            "  ",
-                            group.suggested_name,
-                            (f"  ({count} sub-finding{'s' if count != 1 else ''})", "dim"),
-                        )
-                        targets_list.mount(Static(finding_text, classes="browser-finding-item"))
+                # Findings under this target; drag and drop reorders them within the target
+                findings_list = Vertical(classes="browser-findings-list")
+                targets_list.mount(findings_list)
+                self._findings_lists.append(findings_list)
+                self._refresh_findings_list(findings_list, target.findings)
+
+    @staticmethod
+    def _refresh_findings_list(findings_list: Vertical, findings: Findings) -> None:
+        """Make *findings_list* show the finding groups of *findings*, rebuilding its rows only if they differ."""
+        rows = [row for row in findings_list.children if isinstance(row, _FindingRow)]
+        if [_FindingRow.displayed(row.group) for row in rows] == [_FindingRow.displayed(g) for g in findings.groups]:
+            # Point the rows to the reloaded findings, so a following reorder works with the current data
+            for row, group in zip(rows, findings.groups, strict=True):
+                row.group, row.findings = group, findings
+            return
+        # Screen and disk data differ; rebuild the findings list from scratch
+        findings_list.remove_children()
+        findings_list.mount_all(_FindingRow(group, findings) for group in findings.groups)
+
+    def on_draggable_widget_dropped(self, event: DraggableWidget.Dropped) -> None:
+        """Persist the order of a target's finding groups after one of them was dragged and dropped."""
+        row = event.draggable
+        if not isinstance(row, _FindingRow) or not isinstance(row.parent, Widget):
+            return
+        event.stop()
+        findings = row.findings
+        order = [r.group.uname for r in row.parent.children if isinstance(r, _FindingRow)]
+        if order == [g.uname for g in findings.groups]:
+            # No actual change in order
+            return
+        try:
+            findings.reorder_groups(order)
+        except Exception as exc:
+            self.notify(
+                f"Failed to save the order of findings: {escape(str(exc))}",
+                title="Reorder failed",
+                severity="error",
+                timeout=8,
+            )
+            self.refresh_content()
 
     @staticmethod
     def _error_content(title: str, detail: str) -> Text:

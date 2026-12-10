@@ -695,6 +695,32 @@ class Findings:
         # Write back to file
         self.config_file.write_text(tomlkit.dumps(doc), encoding="utf-8")
 
+    @validate_call
+    def reorder_groups(self, order: list[str]) -> None:
+        """Reorder the finding groups and persist the new order to findings.toml.
+
+        Args:
+            order: Unique names of all finding groups in the new order.
+
+        Raises:
+            SeretoValueError: If `order` does not list each finding group exactly once, or findings.toml does not
+                contain exactly the loaded finding groups.
+        """
+        groups_by_uname = {g.uname: g for g in self.groups}
+        if len(order) != len(set(order)) or set(order) != set(groups_by_uname):
+            raise SeretoValueError("the new order must list each finding group exactly once")
+        new_groups = [groups_by_uname[uname] for uname in order]
+
+        doc = tomlkit.parse(self.config_file.read_text(encoding="utf-8"))
+        if set(doc) != {g.name for g in new_groups}:
+            raise SeretoValueError(f"finding groups in {self.config_file} do not match the loaded ones")
+
+        tables = {g.name: doc.pop(g.name) for g in new_groups}
+        doc.update(tables)
+
+        self.config_file.write_text(doc.as_string(), encoding="utf-8")
+        self.groups = new_groups
+
     @property
     def risks(self) -> Risks:
         """Get the summary of risks for the specified version."""
